@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "agent-kit-desktop": {
+      "command": "python.exe",
+      "args": ["${PLUGIN_ROOT}/scripts/run.py", "broker"],
+      "env": {"PYTHONUTF8": "1"},
+      "timeoutSeconds": 150
+    }
+  }
+}

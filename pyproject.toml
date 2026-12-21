@@ -1,0 +1,18 @@
+[project]
+name = "local-antigravity-agent-kit"
+version = "0.5.1"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+  "psutil==7.2.2; sys_platform == 'win32'",
+  "pywin32==312; sys_platform == 'win32'",
+  "pillow==12.3.0",
+  "openpyxl==3.1.5",
+  "python-docx==1.2.0",
+  "python-pptx==1.0.2",
+  "comtypes==1.5.0; sys_platform == 'win32'",
+  "pypdfium2==4.30.0",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'win32'"]

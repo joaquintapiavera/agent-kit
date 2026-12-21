@@ -1,0 +1,226 @@
+<h1><img src="assets/icon-toast.png" width="40" height="40" alt="Agent Kit logo"> Agent Kit</h1>
+
+![Release v0.5.1](https://img.shields.io/badge/release-v0.5.1-2563eb)
+![Windows 11](https://img.shields.io/badge/Windows-11-0078d4)
+![Python 3.13 / 3.14](https://img.shields.io/badge/Python-3.13%20%7C%203.14-3776ab)
+![License MIT](https://img.shields.io/badge/license-MIT-green)
+
+Agent Kit is a local Windows plugin for [Google Antigravity](https://antigravity.google/docs/plugins/) that adds a guarded desktop MCP broker, Office workflows, browser routing and release-preparation tools. Native lifecycle hooks provide deterministic command checks and compact long terminal results while keeping agent context small.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    A[Google Antigravity]
+    A --> P[PreToolUse: run_command]
+    P -->|allow| C[Terminal command]
+    P -->|deny| N[WinRT security notifier]
+    C --> Q[PostToolUse: run_command]
+    Q -->|compact result| A
+    Q -->|full log| L[(Local temporary logs)]
+    A --> M[Desktop MCP broker: 10 tools]
+    M --> W[Windows capture, input and UI Automation]
+    A --> S[Four on-demand skills]
+    S --> O[Office COM, browser and local shipping tools]
+    A --> F[Native completion and permission notifications]
+```
+
+| Component | Implementation |
+| --- | --- |
+| Plugin manifest | `plugin.json`, native Antigravity plugin version 0.5.1 |
+| Desktop MCP | `scripts/broker.py`, local stdio, 10 tools |
+| Lifecycle hooks | One named hook configuration with two events in `hooks.json` |
+| Runtime | uv-locked Python 3.13.6 and Windows MCP Python 3.14.11 |
+| Skills and rules | Four skills, one shared rule |
+| Notifications | Windows PowerShell 5.1 and WinRT, per-user AUMID |
+
+### Context budget
+
+| Metric | Validated baseline |
+| --- | ---: |
+| Gemma 3 rule and skill Markdown | 971 tokens |
+| Desktop tool-name allowance | 47 tokens |
+| Figma tool-name allowance | 429 tokens |
+| **Base total** | **1,447 / 1,460 tokens** |
+| Figma eager tools (`figmaEager`) | 0 |
+
+The baseline combines local Gemma 3 tokenizer counts for the Markdown with the recorded conservative name allowances. Actual conversation usage depends on the model, installed integrations, tool schemas and invoked skills. Figma remains a separately configured, lazy integration.
+
+## Requirements
+
+- Windows 11 with Google Antigravity and its `agy.exe` CLI installed.
+- [uv](https://docs.astral.sh/uv/) and a Python executable on PATH for the native hooks. The locked runtime resolves the Python versions recorded in the two `.python-version` files.
+- Windows PowerShell 5.1 for native notifications.
+- Microsoft Word, Excel or PowerPoint installed locally for the corresponding COM operations.
+- Optional authenticated CLI integrations for repository reads, and Chrome DevTools when explicitly approved. Normal terminal, browser and desktop workflows use their respective local capabilities.
+
+## Install
+
+Close active Agent Kit conversations and preferably exit Antigravity before replacing the plugin. From the source directory in PowerShell:
+
+```powershell
+.\install.ps1
+```
+
+If uv is outside PATH, pass its location using `-Uv`.
+
+```powershell
+.\install.ps1 -Uv "$env:USERPROFILE\tools\uv.exe"
+```
+
+The installer provisions two locked Python environments in an external runtime directory, stages a plugin bundle, verifies a timestamped backup of `.gemini`, validates the bundle, and installs it through the native CLI. By default, the runtime is a sibling directory named `agent-kit-runtime`. The installed plugin is under `%USERPROFILE%\.gemini\config\plugins\agent-kit`.
+
+The installation receipt is written to `agent-kit-runtime/state/installation-receipt.json`. It records the backup, source, runtime and installation locations. The installer checks that the global MCP configuration and OAuth file fingerprints stay intact.
+
+Open a new Antigravity conversation and invoke a skill when needed.
+
+### Verify
+
+Validate the source or the installed bundle with the native plugin validator:
+
+```powershell
+$agy = "$env:USERPROFILE\.gemini\bin\agy.exe"
+& $agy plugin validate --strict --json .
+& $agy plugin validate --strict --json "$env:USERPROFILE\.gemini\config\plugins\agent-kit"
+& $agy plugin list --json
+```
+
+Expected components for v0.5.1 are `hooks: 1`, `skills: 4`, `rules: 1`, `mcpServers: 1` and an empty `findings` array. One named hook configuration contains both active lifecycle events.
+
+### Workspace-only development
+
+For workspace usage, place or link the source at `./agent-kit` and copy `project-template/AGENTS.md` into the project root. Keep a single active copy of the rules and skills. The locked source environments can be prepared independently:
+
+```powershell
+uv sync --locked
+uv sync --locked --project runtime/windows-mcp
+```
+
+For source-mode desktop and Office scripts, use `uv run --locked python scripts/<script>.py`. The installed dispatcher uses an external runtime descriptor generated by the installer.
+
+## Desktop MCP tools
+
+| Tool | Purpose |
+| --- | --- |
+| `foreground` | Inspect or explicitly focus an allowed window |
+| `windows` | List visible supported windows and their bounds |
+| `ui_tree` | Inspect visible UI Automation controls |
+| `launch` | Reuse or open an enabled built-in app alias |
+| `open_app` | Resolve an installed app by name with user approval |
+| `capture` | Capture a window or primary screen and return a snapshot ID |
+| `click` | Click a verified pixel using a fresh snapshot |
+| `drag` | Drag between verified pixels inside the target |
+| `paste` | Enter Unicode text without changing the clipboard |
+| `batch` | Execute a bounded input sequence or UIA actions and return an image |
+
+Use `windows` to identify the target, `capture(hwnd=0, focus_hwnd=...)` for interactive screen work, or `capture(hwnd=...)` for window snapshots. Images are JPEG at up to 1280 pixels wide. Use the returned `scale` and `pixelScale` for coordinate mapping.
+
+Physical input requires a verified foreground target and a fresh snapshot. A failed foreground restoration stops input. UIA actions can operate without physical input when supported. Press **Esc** physically to stop a desktop session. The visual progress indicator has a 35-second idle lease. End a session explicitly with `batch(end_session=true, steps=[])`.
+
+Allowed app aliases can be reduced through `allowed-apps.json`. App resolution uses installed application registrations, Start menu shortcuts and PATH. Shell and script interpreters are excluded from app launching.
+
+## Skills
+
+| Skill | Use |
+| --- | --- |
+| `/agent-kit-desktop` | Verified GUI capture, native input and UI Automation |
+| `/agent-kit-browser` | Antigravity browser, interactive signed-in Chrome, optional approved CDP |
+| `/agent-kit-office` | Supervised Word, Excel and PowerPoint workflows and PDF previews |
+| `/agent-kit-ship` | Local Git inspection, release preparation, repository reads and deployment checks |
+
+Office authoring uses the project libraries. Supervised Office automation supports PDF export, Excel recalculation and PowerPoint PDF/PNG rendering. PowerPoint operations on an existing session use a temporary deck copy. Excel PDF export depends on Excel's print layout.
+
+Examples from an installed kit directory:
+
+```powershell
+python scripts/run.py office inspect-pptx .\deck.pptx
+python scripts/run.py office word .\report.docx .\report.pdf --contact-sheet
+python scripts/run.py ship audit --root .
+```
+
+The integrated browser is preferred for public and local browser tasks. Signed-in Chrome sessions use desktop interaction when required. CDP is an explicit, separately approved option. Shipping operations that mutate an external system require user approval.
+
+## Deterministic command safety
+
+`PreToolUse` evaluates `run_command` arguments before execution.
+
+| Pattern | Result |
+| --- | --- |
+| `git push --force` or `git push -f` | Deny |
+| Forced recursive deletion of the project root, parent, external or unresolved targets | Deny |
+| Direct reads of secret files such as `.env`, `id_rsa` or `*.pem` | Deny |
+| Ordinary commands and internal hook errors | Allow |
+
+The hook returns an explicit JSON decision with exit code 0. A denied decision includes a reason. Allow delegates to Antigravity's usual permission checks. The guard is pattern-based and fail-open. Keep the native terminal sandbox and review policy enabled for the appropriate workspace.
+
+## Automatic log compaction
+
+`PostToolUse` compacts recognized noisy commands such as pytest, npm, pnpm, Docker and Git diff when their output exceeds 4,000 characters or 100 lines. The preview selects opening lines, diagnostic context and final summary lines.
+
+| Condition | Hook output |
+| --- | --- |
+| Large output from a recognized command | JSON containing `overwriteResult` and the saved log path |
+| Short output, other commands or hook error | `{}` |
+
+Recover the complete output from `%TEMP%\agent-kit-logs\` using the path appended to the compacted result:
+
+```powershell
+Get-ChildItem (Join-Path $env:TEMP 'agent-kit-logs') -File
+```
+
+Logs are stored locally and can contain command output. Review and redact them before sharing or attaching to issues.
+
+## Native Windows notifications
+
+Agent Kit shows a security notification only when a guarded command is denied and Antigravity is out of focus. Antigravity's native notification system handles completion and permission notifications.
+
+The notifier uses Windows PowerShell 5.1 and WinRT, registers `AgentKit.Antigravity.Notify` under HKCU with display name **Agent Kit**, and uses the bundled PNG icon. Each event has a distinct tag and a two-hour expiration. The toast uses a native Close button.
+
+| Environment variable | Behavior |
+| --- | --- |
+| `AGENT_KIT_NOTIFY=0` | Disable Agent Kit security notifications |
+| `AGENT_KIT_SOUND=0` | Keep cards silent |
+| `AGENT_KIT_NOTIFY_ALWAYS=1` | Override foreground suppression |
+| `AGENT_KIT_CU_OVERLAY=0` | Disable desktop progress indicator |
+| `AGENT_KIT_UV` | Override the uv executable location for installer or nested launches |
+
+Manual notification test:
+
+```powershell
+python scripts/notify.py alert "Test alert" "Security notification test." --always --no-sound
+```
+
+## Uninstall and rollback
+
+Close Agent Kit conversations before removal.
+
+```powershell
+.\uninstall.ps1
+# Optional: archive the managed runtime as well.
+.\uninstall.ps1 -ArchiveRuntime
+```
+
+The uninstaller creates and verifies another backup before removing the managed plugin through the native CLI. It checks that global MCP configuration and OAuth fingerprints stay intact. Source files and backups remain available.
+
+To roll back, locate the backup recorded in the previous installation receipt or in `%USERPROFILE%\.gemini-backups\`. Inspect its `config/plugins/agent-kit/plugin.json` for the desired version and its runtime descriptor for compatibility. Prefer reinstalling a matching older source checkout with its locked dependencies, which creates a fresh verified backup. If only the backed-up plugin bundle is available, validate it first and ensure its external runtime is still compatible before restoring that bundle via `agy plugin install <backup-plugin-directory>`. Avoid replacing the entire live `.gemini` profile during a plugin-only rollback.
+
+## Troubleshooting
+
+| Symptom | Resolution |
+| --- | --- |
+| uv or agy is unavailable | Verify the executable, PATH, or pass `-Uv`; the installer also checks the default Antigravity CLI location. |
+| Plugin replacement fails with a file lock | Close active Agent Kit conversations and Antigravity, then retry the installer. |
+| Desktop actions refuse input | Inspect the current foreground window, capture again and verify the target before retrying. |
+| `[WinError 5]` starting locked Python | Use the authorized host route. A workspace-local Python can inspect PPTX files directly. |
+| Office export fails | Ensure the appropriate desktop Office application and printer layout are available. Inspect the resulting PDF or preview. |
+| Toasts do not appear | Check Windows notification settings, Antigravity focus and the notification environment variables. Test with `--always --no-sound`. |
+| Long command output looks incomplete | Open the full log path appended by the post-tool hook. |
+| Plugin validation fails | Run strict validation on the source and inspect the JSON findings before installation. |
+
+For terminal sandbox access, use `BypassSandbox: true` only when the terminal tool actually exposes it and the required host access has been authorized.
+
+## License and support
+
+[MIT](LICENSE) · [Changelog](CHANGELOG.md) · [Security policy](SECURITY.md)
+
+Agent Kit is an independent plugin for Google Antigravity. Third-party packages retain their respective licenses.
