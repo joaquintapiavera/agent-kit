@@ -40,6 +40,7 @@ class EscapeStop:
     def __init__(self):
         self.stopped=threading.Event()
         self.ready=threading.Event()
+        self.closing=threading.Event()
         self.hook=None
 
     def physical(self,vk,flags,message):
@@ -60,7 +61,7 @@ class EscapeStop:
         self.ready.set()
         if self.hook:
             try:
-                while u.GetMessageW(c.byref(msg),None,0,0)>0:
+                while not self.closing.is_set() and u.GetMessageW(c.byref(msg),None,0,0)>0:
                     u.TranslateMessage(c.byref(msg));u.DispatchMessageW(c.byref(msg))
             finally:
                 u.UnhookWindowsHookEx(self.hook)
@@ -69,11 +70,14 @@ class EscapeStop:
         self.thread=threading.Thread(target=self._listen,daemon=True)
         self.thread.start()
         if not self.ready.wait(2) or not self.hook:
+            self.__exit__()
             raise Stopped("Could not arm the physical Escape stop.")
         return self
 
     def __exit__(self,*_):
-        u.PostThreadMessageW(self.thread_id,0x12,0,0)
+        self.closing.set()
+        if self.ready.is_set() and self.thread.is_alive():
+            u.PostThreadMessageW(self.thread_id,0x12,0,0)
         self.thread.join(2)
 
     def check(self):
@@ -152,20 +156,20 @@ def mouse(flag,point=None,data=0):
 def click(point,button,count,stop,verify):
     down,up=(2,4) if button=="left" else (8,16)
     for index in range(count):
-        stop.check();verify(point)
+        stop.check();verify(point);stop.check()
         send(mouse(0,point),mouse(down),mouse(up))
         if index+1<count:stop.pause(.08)
 
 
 def scroll(point,direction,amount,stop,verify):
-    stop.check();verify(point)
+    stop.check();verify(point);stop.check()
     send(mouse(0,point),mouse(0x800,data=120*amount*(1 if direction=="up" else -1)))
 
 
 def drag(points,stop,verify):
-    stop.check();verify(points[0]);send(mouse(0,points[0]),mouse(2))
+    stop.check();verify(points[0]);stop.check();send(mouse(0,points[0]),mouse(2))
     try:
         for point in points[1:]:
-            stop.check();verify(point);send(mouse(0,point));stop.pause(.012)
+            stop.check();verify(point);stop.check();send(mouse(0,point));stop.pause(.012)
     finally:
         send(mouse(4))

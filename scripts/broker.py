@@ -7,23 +7,26 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 from uuid import uuid4
 
 import win32gui
 
-from desktop import DesktopError, capture, perform, target, windows, foreground_info, focus_screen, related_window, image_path, annotate_image
+from desktop import DesktopError, capture, perform, target, windows, foreground_info, focus_screen, related_window, image_path, grid_fields, MAX_SNAPSHOT_AGE
 from launch import APPS, launch, open_app
-from ui_tree import inspect_tree
+from ui_tree import inspect_tree, POINT_WORKER
 from native_input import normalize_shortcut, Stopped
 from cu_overlay import VISUAL_SESSION
 from cu_progress import CUProgress,ProgressStop
 
 PROGRESS=CUProgress()
 
-POINT = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}
+POINT = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2, "description": "Raw snapshot image pixels [x, y] within size (0 <= x < width, 0 <= y < height), matching the grid ticks. Never use 0-1000 normalized coordinates."}
 EXPECT = {"type":"string", "minLength":1, "maxLength":160}
 SNAPSHOT = {"type": "string", "pattern": "^[a-f0-9]{32}$"}
 BATCH_STEPS = {
+    "repeat_targets": {"count":{"type":"integer","minimum":1,"maximum":20,
+        "description":"Practice only: one moving bright circle in a screen crop. Sole step. Stop on ambiguity."}},
     "click": {"pixel": POINT, "button": {"enum": ["left", "right"]}, "clicks": {"type":"integer","enum":[1,2]}, "expect": EXPECT},
     "scroll": {"pixel": POINT, "direction": {"enum":["up","down"]}, "amount":{"type":"integer","minimum":1,"maximum":10}},
     "drag": {"start":POINT,"end":POINT},
@@ -48,24 +51,27 @@ TOOLS = {
     "ui_tree": ("Read visible interactive controls in a window without activating it.", {"hwnd": {"type":"integer","minimum":1}}),
     "launch": ("Reuse an app window or open a locally enabled app alias.", {"app": {"type": "string", "enum": list(APPS)}}),
     "open_app": ("Resolve and open an installed app by name, with explicit user approval.", {"name":{"type":"string","minLength":1,"maxLength":100}}),
-    "capture": ("Capture the primary screen (hwnd omitted or 0) or a window. Returns a JPEG and snapshot ID.",
+    "capture": ("Capture the primary screen (hwnd omitted or 0) or a window. Returns a JPEG and snapshot ID. Use region [left,top,right,bottom] in returned full image pixels. For moving practice circles crop the play area, then batch repeat_targets.",
                 {"hwnd": {"type": "integer", "minimum": 0},"target":{"enum":["screen","window"]},
-                 "focus_hwnd":{"type":"integer","minimum":1},"grid":{"type":"boolean","default":True},"region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4}}),
+                 "region_space":{"enum":["auto","image","native"]},"focus_hwnd":{"type":"integer","minimum":1},"grid":{"type":"boolean","description":"Defaults off for compact crops or repeat_targets, on otherwise."},"region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4}}),
     "click": ("Left click an inspected image pixel from a fresh snapshot.",
               {"snapshot": SNAPSHOT, "pixel": POINT,"expect":EXPECT}),
     "drag": ("Drag between inspected image pixels within the target.",
              {"snapshot": SNAPSHOT, "start": POINT, "end": POINT}),
     "paste": ("Type Unicode text without changing the clipboard.",
               {"snapshot": SNAPSHOT, "text": {"type": "string", "minLength": 1, "maxLength": 32768}}),
-    "batch": ("Run verified gestures or native UIA actions and return one image. Physical Escape cancels.",
+    "batch": ("Use one repeat_targets step for repeated practice circles. Otherwise run verified gestures or native UIA actions. Physical Escape cancels. A cropped screen snapshot keeps its region in the returned image; coordinates are relative to that image.",
               {"snapshot": SNAPSHOT,"end_session":{"type":"boolean"},"focus_hwnd":{"type":"integer","minimum":1},
-               "annotate":{"type":"boolean"}, "grid":{"type":"boolean","default":True}, "steps": {"type": "array", "minItems": 0, "maxItems": 20,
+               "annotate":{"type":"boolean"}, "grid":{"type":"boolean","description":"Defaults off for compact crops or repeat_targets, on otherwise."}, "steps": {"type": "array", "minItems": 0, "maxItems": 20,
                 "items": {"oneOf": [schema({"action": {"const": action}, **fields}, ("button","clicks","expect") if action=="click" else ())
                                     for action, fields in BATCH_STEPS.items()]}}}),
 }
 
 
-OPTIONAL={"foreground":("hwnd",),"capture":("hwnd","target","focus_hwnd","region","grid"),"click":("expect",),"batch":("end_session","focus_hwnd","annotate","grid")}
+for tool in ("capture","batch"):
+    TOOLS[tool][1]["compact"]={"type":"boolean","default":False,"description":"Use true for concise visual replies."}
+
+OPTIONAL={"foreground":("hwnd",),"capture":("compact","hwnd","target","focus_hwnd","region","region_space","grid"),"click":("expect",),"batch":("compact","end_session","focus_hwnd","annotate","grid")}
 
 
 def describe():
@@ -84,7 +90,10 @@ def validate_steps(steps,allow_empty=False):
         required = fields - {"button", "clicks", "expect"} if action == "click" else fields
         if not required <= set(step) <= fields:
             raise DesktopError("Unknown batch step or unexpected parameters.")
-        if action in {"click","scroll"}:
+        if action=="repeat_targets":
+            if len(steps)!=1 or type(step["count"]) is not int or not 1<=step["count"]<=20:
+                raise DesktopError("Use repeat_targets alone with a count from 1 to 20.")
+        elif action in {"click","scroll"}:
             points = step["pixel"]
             if not isinstance(points, list) or len(points) != 2 or any(type(p) is not int for p in points):
                 raise DesktopError("Expected a pair of integer image coordinates.")
@@ -147,9 +156,12 @@ def validate(name, arguments):
             validate_steps(value,arguments.get("end_session") is True)
         if key=="end_session" and type(value) is not bool:raise DesktopError("Invalid end_session.")
         if key=="expect":validate_expect(value)
+        if key=="compact" and type(value) is not bool:raise DesktopError("Invalid compact.")
         if key=="grid" and type(value) is not bool:raise DesktopError("Invalid grid.")
         if key=="annotate" and type(value) is not bool:raise DesktopError("Invalid annotate.")
         if key=="focus_hwnd" and (type(value) is not int or value<1):raise DesktopError("Invalid focus_hwnd.")
+        if key=="region_space" and (value not in ("auto","native","image") or "region" not in arguments):
+            raise DesktopError("Choose auto, image or native with a region.")
         if key=="region" and (not isinstance(value,list) or len(value)!=4 or any(type(x) is not int for x in value)):
             raise DesktopError("Region requires four integer coordinates.")
     if name=="capture" and ("target" in arguments and
@@ -160,7 +172,7 @@ def validate(name, arguments):
 
 
 def content(value, screenshot=None):
-    result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=True)}]}
+    result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=True, separators=(",",":"))}]}
     if screenshot:
         result["content"].append({"type": "image", "mimeType": "image/jpeg",
                                   "data": base64.b64encode(screenshot.read_bytes()).decode("ascii")})
@@ -168,6 +180,7 @@ def content(value, screenshot=None):
 
 
 def call(name, arguments, state):
+    started=time.perf_counter()
     validate(name, arguments)
     if name == "foreground":
         if "hwnd" in arguments:
@@ -187,22 +200,32 @@ def call(name, arguments, state):
         return content(open_app(arguments["name"],state.parent))
     if name=="batch" and arguments.get("end_session") and all(step["action"]=="wait_ms" for step in arguments["steps"]):
         fields=PROGRESS.fields()
-        info=foreground_info()
-        PROGRESS.foreground(info)
-        VISUAL_SESSION.close();VISUAL_SESSION.fresh();PROGRESS.reset()
+        VISUAL_SESSION.close()
+        POINT_WORKER.close()
+        if arguments.get("compact"):
+            info={}
+        else:
+            info=foreground_info()
+            PROGRESS.foreground(info)
+        PROGRESS.reset()
         return content({"ended":True,"overlay":{"removed":True},**fields,**info})
     if name=="capture" and VISUAL_SESSION.cancelled:PROGRESS.reset()
-    PROGRESS.touch()
-    if PROGRESS.halted:raise ProgressStop(PROGRESS.halted)
     if name=="batch":PROGRESS.start_batch()
+    else:
+        PROGRESS.touch()
+        if PROGRESS.halted:raise ProgressStop(PROGRESS.halted)
     identifier = uuid4().hex
     destination = state / f"{identifier}.json"
     if name == "capture":
+        grid=arguments.get("grid",not (arguments.get("compact") and "region" in arguments))
+        if not (arguments.get("compact") and "region" in arguments):
+            try:POINT_WORKER.start()
+            except Exception:pass
         hwnd=arguments.get("hwnd",0)
         if hwnd==0:
             with VISUAL_SESSION.action(0,fresh=True) as (stop,overlay):
                 if "focus_hwnd" in arguments:focus_screen(arguments["focus_hwnd"])
-                evidence=capture(None,0,destination,region=arguments.get("region"))
+                evidence=capture(None,0,destination,region=arguments.get("region"),region_space=arguments.get("region_space","auto"),grid=grid)
                 if "focus_hwnd" in arguments and not related_window(arguments["focus_hwnd"],evidence["foregroundHwnd"]):
                     raise DesktopError("The focused app changed before capture.")
                 stop.check()
@@ -210,29 +233,56 @@ def call(name, arguments, state):
             PROGRESS.foreground(evidence)
         else:
             VISUAL_SESSION.fresh()
-            evidence=capture(None,hwnd,destination)
-        grid = arguments.get("grid",True)
-        evidence["grid"] = grid
-        if grid:
-            display,_ = annotate_image(destination.with_suffix(".jpg"),evidence,[],grid=True)
-            evidence.update(displayImage=display.name,gridInterval=50 if evidence.get("zoom") else 100)
+            evidence=capture(None,hwnd,destination,grid=grid)
+        evidence.update(grid_fields(evidence,grid))
     else:
         parameters = Namespace(action=name, snapshot=state / f"{arguments['snapshot']}.json",
-            replace_clipboard=False, **{k: v for k, v in arguments.items() if k not in {"snapshot", "text"}})
-        evidence = perform(None, parameters, destination, paste_text=arguments.get("text"))
+            **{k: v for k, v in arguments.items() if k not in {"snapshot", "text"}})
+        frames=[]
+        evidence = perform(None, parameters, destination, paste_text=arguments.get("text"),frame_callback=frames.append)
         if evidence.get("hwnd")==0:PROGRESS.foreground(evidence)
-        if not evidence.get("closed"):
-            PROGRESS.observe(evidence,destination.with_suffix(".jpg"))
+        if not evidence.get("closed") and not arguments.get("end_session"):
+            PROGRESS.observe(evidence,frames[0])
         if name=="batch":evidence.update(PROGRESS.fields())
-        if arguments.get("end_session"):PROGRESS.reset()
+        if arguments.get("end_session"):
+            PROGRESS.reset()
+            POINT_WORKER.close()
     PROGRESS.finish()
     image=destination.with_name(evidence["displayImage"]) if evidence.get("displayImage") else destination.with_suffix(".jpg")
+    evidence.pop("screenGeometry",None)  # private snapshot guard
+    if arguments.get("compact"):
+        for key in ("foregroundTitle","title","after","image","displayImage","originAfter","scaleAfter","captured"):
+            evidence.pop(key,None)
+        for key, current in (("originBefore","origin"),("scaleBefore","scale")):
+            if evidence.get(key)==evidence.get(current):
+                evidence.pop(key,None)
+        if not evidence.get("uia"):
+            evidence.pop("uia",None)
+    if name in ("capture","batch"):
+        evidence["brokerMs"]=round((time.perf_counter()-started)*1000)
     return content({"id":identifier,**evidence},None if evidence.get("closed") else image)
+
+
+def prune_snapshots(state):
+    cutoff=time.time()-max(3600,MAX_SNAPSHOT_AGE*2)
+    try:
+        with os.scandir(state) as entries:
+            for entry in entries:
+                if not re.fullmatch(r"[a-f0-9]{32}\.(?:json|jpg|png)",entry.name):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_mtime<cutoff:
+                        os.unlink(entry.path)
+                except OSError:
+                    continue
+    except OSError:
+        pass
 
 
 def serve():
     state = Path(os.environ["AGENT_KIT_STATE"]) / "broker"
     state.mkdir(parents=True, exist_ok=True)
+    next_prune=0
     for line in sys.stdin:
         try:
             message = json.loads(line)
@@ -244,13 +294,17 @@ def serve():
         reply = {"jsonrpc": "2.0", "id": message["id"]}
         if method == "initialize":
             reply["result"] = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
-                               "serverInfo": {"name": "agent-kit-desktop", "version": "0.7.0"}}
+                               "serverInfo": {"name": "agent-kit-desktop", "version": "0.10.0"}}
         elif method == "ping":
             reply["result"] = {}
         elif method == "tools/list":
             reply["result"] = {"tools": describe()}
         elif method == "tools/call":
+            if time.monotonic()>=next_prune:
+                prune_snapshots(state)
+                next_prune=time.monotonic()+600
             params = message.get("params", {})
+            if not isinstance(params,dict):params={}
             try:
                 reply["result"] = call(params.get("name"), params.get("arguments", {}), state)
             except (DesktopError,Stopped,ProgressStop) as error:
@@ -258,19 +312,27 @@ def serve():
                 info=foreground_info()
                 info["foregroundChanged"]=PROGRESS.last_foreground is not None and (info["foregroundProcess"],info["foregroundPid"])!=PROGRESS.last_foreground
                 if isinstance(error,ProgressStop):
-                    VISUAL_SESSION.close();fields.update(error.evidence);fields["overlay"]={"removed":True}
-                if "ESC_STOP" in str(error):PROGRESS.reset()
+                    VISUAL_SESSION.close();POINT_WORKER.close()
+                    fields.update(error.evidence);fields["overlay"]={"removed":True}
+                if "ESC_STOP" in str(error):
+                    PROGRESS.reset()
+                    POINT_WORKER.close()
+                args=params.get("arguments")
+                if isinstance(args,dict) and args.get("compact") is True:
+                    info.pop("foregroundTitle",None)
                 reply["result"] = content({"error": str(error),**fields,**info,**getattr(error,"evidence",{})}) | {"isError": True}
             except Exception:
                 reply["result"] = content({"error": "Desktop operation failed. Reobserve the foreground window."}) | {"isError": True}
         else:
             reply["error"] = {"code": -32601, "message": "Method not found"}
-        print(json.dumps(reply, ensure_ascii=True), flush=True)
+        print(json.dumps(reply, ensure_ascii=True, separators=(",",":")), flush=True)
 
 
 def main():
     try:serve()
-    finally:VISUAL_SESSION.close()
+    finally:
+        POINT_WORKER.close()
+        VISUAL_SESSION.close()
 
 
 if __name__ == "__main__":

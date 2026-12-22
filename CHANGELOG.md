@@ -4,6 +4,25 @@ All notable changes to Agent Kit are documented here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.10.0]
+
+- Track moving practice circles locally in a bounded repeat_targets batch with foreground checks and Esc cancellation.
+- Route aim practice to the desktop skill and expose local broker and detection timings.
+- Resolve native and image crop coordinates, omit unnecessary grids and adapt JPEG quality near the inline budget.
+
+## [0.9.0]
+
+- Add optional compact visual replies and prefer region reuse in the desktop skill.
+- Reduce repeated frame work and skip progress fingerprinting on session close.
+- Bound idle point workers, tighten Escape and clipboard cancellation, and verify window ownership and geometry.
+- Rotate expired broker snapshots without touching unrelated files.
+
+## [0.8.0] - 2026-12-22
+
+- Reuse a bounded UI Automation point worker between clicks, with automatic recovery.
+- Compare and annotate clean frames in memory, with adaptive stabilization for single clicks.
+- Preserve screen regions between batches and target 9000-byte JPEGs at quality 75, 60 or 45.
+
 ## [0.7.0] - 2026-12-22
 
 - Add optional pixel rulers and subtle grid guides to capture and batch display images.

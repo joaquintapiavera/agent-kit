@@ -7,12 +7,12 @@ import io
 import json
 from pathlib import Path
 import queue
-import re
 import threading
 import time
 import unicodedata
 
 from PIL import Image, ImageGrab, ImageChops, ImageDraw
+import visual_targets
 import psutil
 import win32clipboard
 import win32api
@@ -25,9 +25,6 @@ import win32ui
 ROOT = Path(__file__).resolve().parents[1]
 MAX_SNAPSHOT_AGE = 120
 GEOMETRY = ("hwnd", "pid", "started", "class", "region", "dpi")
-KEY = re.compile(r"[a-z0-9]|space|enter|tab|escape|backspace|left|right|up|down|home|end|add|subtract|multiply|divide|decimal")
-CHORDS = {"ctrl+a", "shift+tab", "shift+left", "shift+right", "ctrl+home", "ctrl+end"}
-UPPERCASE = re.compile(r"shift\+[a-z]")
 BLOCKED_PROCESSES = {"cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe", "conhost.exe",
                      "consent.exe", "credentialuibroker.exe", "logonui.exe", "taskmgr.exe",
                      "antigravity.exe", "antigravity ide.exe", "codex.exe", "textinputhost.exe",
@@ -227,22 +224,19 @@ def related_window(hwnd, other):
         return False
     try:
         root = win32gui.GetAncestor(other, 2) or other
-        pid = win32process.GetWindowThreadProcessId(hwnd)[1]
-        owner = win32gui.GetAncestor(hwnd, 3)
-        return (win32process.GetWindowThreadProcessId(root)[1] == pid
-                or bool(owner and owner == win32gui.GetAncestor(root, 3)))
+        owner = win32gui.GetAncestor(hwnd, 3)  # GA_ROOTOWNER
+        return root == hwnd or bool(owner and owner == win32gui.GetAncestor(root, 3))
     except win32gui.error:
         return False
 
 
 def covered_by_target(hwnd, point):
-    hit = win32gui.WindowFromPoint(tuple(point))
     try:
         screen_guard(point, expected_hwnd=hwnd,
                      expected_pid=win32process.GetWindowThreadProcessId(hwnd)[1])
     except DesktopError:
         return False
-    return bool(hit)
+    return True
 
 
 def occlusion_error(point, hwnd):
@@ -254,9 +248,10 @@ def occlusion_error(point, hwnd):
     return DesktopError("The window under the point changed. Capture again.")
 
 
-def bring_for_gesture(snapshot):
+def bring_for_gesture(snapshot, *, force=False):
     hwnd=snapshot["hwnd"]
-    if related_window(hwnd,win32gui.GetForegroundWindow()) and win32gui.GetForegroundWindow()!=hwnd:
+    foreground=win32gui.GetForegroundWindow()
+    if (not force or foreground!=hwnd) and related_window(hwnd,foreground):
         return check_snapshot(snapshot)
     activate(hwnd,snapshot)
     win32gui.SetWindowPos(hwnd,win32con.HWND_TOP,0,0,0,0,
@@ -372,14 +367,28 @@ def check_corners(hwnd, region):
             raise DesktopError("Another window overlaps a corner of the capture.")
 
 
+def screen_geometry(hwnd):
+    return [*win32gui.GetWindowRect(hwnd), user32.GetDpiForWindow(hwnd),
+            user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)] if hwnd else None
+
+
 def read_frame(hwnd, *, require_foreground=False, allow_foreground=True, native_region=None):
     if hwnd==0:
         region=native_region or [0,0,user32.GetSystemMetrics(0),user32.GetSystemMetrics(1)]
         for _ in range(2):
             before=foreground_info()
-            image=ImageGrab.grab(bbox=tuple(region),all_screens=True)
+            geometry=screen_geometry(before["foregroundHwnd"])
+            image=ImageGrab.grab()
+            if native_region is None and region[2:]!=list(image.size):
+                raise DesktopError("Screen dimensions changed. Capture again.")
+            if native_region is not None and list(region)!=[0,0,*image.size]:
+                if not (0<=region[0]<region[2]<=image.width and 0<=region[1]<region[3]<=image.height):
+                    raise DesktopError("Screen dimensions changed. Capture again.")
+                image=image.crop(tuple(region))
             after=foreground_info()
-            if before["foregroundHwnd"]==after["foregroundHwnd"]:
+            if (before["foregroundHwnd"]==after["foregroundHwnd"] and before["foregroundPid"]==after["foregroundPid"]
+                    and geometry==screen_geometry(after["foregroundHwnd"])):
+                after["screenGeometry"]=geometry
                 return {"hwnd":0,"target":"screen","region":region,"captureMethod":"screen",**after},image
         raise DesktopError("Foreground changed during screen capture. Reobserve before input.")
     _, before = identity(hwnd)
@@ -418,52 +427,96 @@ def read_frame(hwnd, *, require_foreground=False, allow_foreground=True, native_
     return state,image
 
 
-def publish_image(state,image,destination,*,zoom=False):
+def prepare_image(state, image, *, zoom=False):
     width,height=image.size
     if width>1280 and not zoom:
-        image=image.resize((1280,max(1,round(height*1280/width))),Image.Resampling.LANCZOS)
-    transform={"origin":state["region"][:2],"scale":image.width/width,
-               "pixelScale":[width/image.width,height/image.height],"size":list(image.size)}
-    frame=io.BytesIO();image.convert("RGB").save(frame,format="JPEG",quality=80,optimize=True)
-    state.update(transform,captured=time.time(),image=destination.with_suffix(".jpg").name,zoom=zoom)
-    save_new(destination.with_suffix(".jpg"),frame.getvalue())
-    save_new(destination, json.dumps(state, indent=2).encode("utf-8"))
+        image=image.resize((1280,max(1,round(height*1280/width))),Image.Resampling.BICUBIC)
+    state.update(origin=state["region"][:2], scale=image.width/width,
+                 pixelScale=[width/image.width,height/image.height], size=list(image.size),
+                 captured=time.time(), zoom=zoom)
+    return state,image if image.mode=="RGB" else image.convert("RGB")
+
+
+def encode_image(image, *, zoom=False):
+    for quality in ((75,60,45,36) if zoom else (75,)):
+        frame=io.BytesIO()
+        image.save(frame,format="JPEG",quality=quality,optimize=True)
+        data=frame.getvalue()
+        # Preserve detail on dense crops where another quality drop cannot help.
+        if not zoom or len(data)<=9000 or (quality==45 and len(data)>11500):
+            break
+    return data
+
+
+def grid_fields(state, grid):
+    return {"grid":grid, **({"gridInterval":50 if state.get("zoom") else 100} if grid else {})}
+
+
+def publish_image(state,image,destination,*,points=(),grid=False):
+    if state.get("zoom") and state["hwnd"]==0:
+        target=visual_targets.detect(image)
+        if target:
+            state["visualTarget"]=target
+    if points or grid:
+        image=image.copy()
+        annotate_image(image,state,points,grid=grid)
+    data=encode_image(image,zoom=state["zoom"])
+    state.update(image=destination.with_suffix(".jpg").name,inlineFriendly=len(data)<=9000)
+    if points or grid:
+        state["displayImage"]=state["image"]
+    save_new(destination.with_suffix(".jpg"),data)
+    save_new(destination,json.dumps(state,separators=(",",":")).encode("utf-8"))
     return state
 
 
-def screen_crop(region):
+def screen_crop(region, space="auto"):
     width,height=user32.GetSystemMetrics(0),user32.GetSystemMetrics(1)
     display_width=min(1280,width);display_height=round(height*display_width/width)
     left,top,right,bottom=region
-    if not (0<=left<right<=display_width and 0<=top<bottom<=display_height):
+    fits_image=0<=left<right<=display_width and 0<=top<bottom<=display_height
+    if space=="native" or (space=="auto" and not fits_image):
+        if 0<=left<right<=width and 0<=top<bottom<=height:
+            return list(region)
+        raise DesktopError(f"Region outside {display_width}x{display_height} image and {width}x{height} desktop.")
+    if not fits_image:
         raise DesktopError(f"Region must lie within the {display_width}x{display_height} screen image.")
     return [round(left*width/display_width),round(top*height/display_height),round(right*width/display_width),round(bottom*height/display_height)]
 
 
-def capture(get_client,hwnd,destination,*,require_foreground=False,allow_foreground=True,region=None,native_region=None,stabilize=None,zoom=False):
+def capture_frame(hwnd,*,require_foreground=False,allow_foreground=True,region=None,region_space="auto",native_region=None,stabilize=None,zoom=False,fast=False):
     if region is not None:
-        native_region=screen_crop(region);zoom=True
+        native_region=screen_crop(region,region_space);zoom=True
     options=dict(require_foreground=require_foreground,allow_foreground=allow_foreground,native_region=native_region)
+    started=time.monotonic()
     state,image=read_frame(hwnd,**options)
     if stabilize is not None:
         deadline=time.monotonic()+.45
-        for _ in range(3):
-            if time.monotonic()+.12>deadline:break
-            stabilize.pause(.12)
+        interval=.05 if fast else .12
+        previous=None
+        for _ in range(4 if fast else 3):
+            if time.monotonic()+interval>deadline:break
+            stabilize.pause(interval)
             next_state,next_image=read_frame(hwnd,**options)
             if image.size==next_image.size:
-                small=(min(320,image.width),min(180,image.height))
-                diff=ImageChops.difference(image.resize(small),next_image.resize(small))
+                factor=(max(1,image.width//320),max(1,image.height//180))
+                if previous is None:previous=image.reduce(factor)
+                current=next_image.reduce(factor)
+                diff=ImageChops.difference(previous,current)
+                previous=current
                 stable=all(high<=12 for low,high in diff.getextrema())
-            else:stable=False
+            else:stable=False;previous=None
             state,image=next_state,next_image
-            if stable:break
-    return publish_image(state,image,destination,zoom=zoom)
+            if stable and (not fast or time.monotonic()-started>=.10):break
+            interval=max(.001,.10-(time.monotonic()-started)) if fast and stable else .10 if fast else .12
+    return prepare_image(state,image,zoom=zoom)
 
 
-def frame_diff(before,after,before_path,after_path):
-    with Image.open(before_path) as source, Image.open(after_path) as target_image:
-        a=source.convert("RGB");b=target_image.convert("RGB")
+def capture(get_client,hwnd,destination,*,grid=False,**options):
+    state,image=capture_frame(hwnd,**options)
+    return publish_image(state,image,destination,grid=grid)
+
+
+def frame_diff(before,after,a,b):
     if a.size!=b.size or before["region"]!=after["region"]:
         return {"screenChanged":True,"changePercent":100.0,"diffBox":[0,0,*b.size]}
     if after["hwnd"]==0:
@@ -502,8 +555,7 @@ def draw_coordinate_grid(image, interval):
             draw.line((x, y-3, x, y+3), fill=(0, 0, 0, 48))
 
 
-def annotate_image(path,after,points,*,grid=False):
-    with Image.open(path) as source:image=source.convert("RGB")
+def annotate_image(image,after,points,*,grid=False):
     if grid:
         draw_coordinate_grid(image, 50 if after.get("zoom") else 100)
     draw=ImageDraw.Draw(image);mapped=[]
@@ -515,9 +567,7 @@ def annotate_image(path,after,points,*,grid=False):
         draw.ellipse((x-r,y-r,x+r,y+r),outline="#ff2020",width=2)
         draw.line((x-6,y,x+6,y),fill="#ff2020",width=2);draw.line((x,y-6,x,y+6),fill="#ff2020",width=2)
         if len(points)>1:draw.text((x+11,y-9),str(number),fill="#ff2020",stroke_width=1,stroke_fill="#ffffff")
-    name=path.with_name(path.stem+"-annotated.jpg")
-    image.save(name,format="JPEG",quality=85,optimize=True)
-    return name,mapped
+    return mapped
 
 
 def load_snapshot(path):
@@ -528,31 +578,14 @@ def load_snapshot(path):
 
 
 def check_snapshot(snapshot):
-    current = target(snapshot["hwnd"])
-    if any(snapshot[key] != current[key] for key in ("pid", "started", "class", "region", "dpi")):
-        raise DesktopError("The selected window changed. Capture and inspect it again.")
-    return current
+    return check_window(snapshot, observe=target)
 
 
-def check_window(snapshot):
-    current=window_state(snapshot["hwnd"])
+def check_window(snapshot, *, observe=window_state):
+    current=observe(snapshot["hwnd"])
     if any(snapshot[key]!=current[key] for key in GEOMETRY):
         raise DesktopError("The selected window changed. Capture and inspect it again.")
     return current
-
-
-def settled_focus(snapshot):
-    deadline = time.monotonic() + 0.65
-    previous = None
-    stable_since = time.monotonic()
-    while time.monotonic() < deadline:
-        current = check_snapshot(snapshot)["focus"]
-        if current != previous:
-            previous, stable_since = current, time.monotonic()
-        elif current and time.monotonic() - stable_since >= 0.12:
-            return current
-        time.sleep(0.03)
-    raise DesktopError("No stable child or top-level keyboard focus in the selected window.")
 
 
 def screen_point(snapshot, pixel):
@@ -601,10 +634,12 @@ def screen_guard(point=None, *, switch_only=False, expected_pid=None, expected_h
     protected = agents | {"consent.exe", "credentialuibroker.exe", "logonui.exe", "lockapp.exe"}
     if switch_only and name in agents and root_name in agents:
         return
+    if point is not None and not win32gui.IsWindowEnabled(root):
+        raise DesktopError("The target window is disabled. Inspect its dialog.", **evidence)
     if {name, root_name} & protected:
         raise DesktopError("Input into agent approval or protected system windows is blocked.", **evidence)
     if expected_pid is not None and not (
-            pid == expected_pid or (expected_hwnd and win32gui.IsWindow(expected_hwnd)
+            (not expected_hwnd and pid == expected_pid) or (expected_hwnd and win32gui.IsWindow(expected_hwnd)
             and win32process.GetWindowThreadProcessId(expected_hwnd)[1] == expected_pid
             and related_window(expected_hwnd, root))):
         raise DesktopError(f"Desktop target changed to {name}. Focus the intended app and capture again.", **evidence)
@@ -628,10 +663,12 @@ def image_path(value):
     return path
 
 
-def clipboard_image(value):
+def clipboard_image(value, stop=None, verify=None):
     path = image_path(value)
     try:
         with Image.open(path, formats=[IMAGE_FORMATS[path.suffix.lower()]]) as image:
+            if image.width*image.height > 32_000_000:
+                raise DesktopError("Clipboard image exceeds 32 megapixels.")
             with io.BytesIO() as buffer:
                 image.convert("RGB").save(buffer, format="BMP")
                 dib = buffer.getvalue()[14:]
@@ -647,8 +684,10 @@ def clipboard_image(value):
             except win32gui.error:
                 if attempt == 9:
                     raise DesktopError("Windows clipboard is busy.")
-                time.sleep(.02)
+                (stop.pause if stop else time.sleep)(.02)
         try:
+            if verify:verify()
+            if stop:stop.check()
             win32clipboard.EmptyClipboard()
             win32clipboard.SetClipboardData(win32con.CF_DIB, dib)
         except win32gui.error as error:
@@ -667,8 +706,8 @@ def normalized_label(value):
 def verify_expected_element(expected, element, parent, *, index, remaining, pixel, point):
     if expected is None:
         return
-    label = normalized_label(expected)
-    if label and any(label in normalized_label(item.get(key, ""))
+    label = normalized_label(expected.strip())
+    if label and any(label in normalized_label(item.get(key) or "")
                      for item in (element, parent) if item
                      for key in ("name", "automationId", "controlType")):
         return
@@ -678,7 +717,7 @@ def verify_expected_element(expected, element, parent, *, index, remaining, pixe
                        screenPoint=list(point))
 
 
-def perform(client,args,destination,paste_text=None):
+def perform(client,args,destination,paste_text=None,frame_callback=None):
     from contextlib import contextmanager
     from native_input import EscapeStop,Stopped,click,drag,scroll,shortcut,type_text,normalize_shortcut
     from ui_tree import act_many, element_from_point
@@ -689,6 +728,13 @@ def perform(client,args,destination,paste_text=None):
     focus_hwnd=getattr(args,"focus_hwnd",None)
     if focus_hwnd is not None and not screen:raise DesktopError("focus_hwnd requires a screen snapshot.")
     steps=args.steps if args.action=="batch" else [dict(action=args.action,**({"pixel":args.pixel,"expect":getattr(args,"expect",None)} if args.action=="click" else {"start":args.start,"end":args.end} if args.action=="drag" else {"text":paste_text if paste_text is not None else args.text_file.read_text(encoding="utf-8-sig")}))]
+    repeat=steps[0]["action"]=="repeat_targets"
+    tracking={}
+    if repeat:
+        if not screen or not initial.get("zoom") or not initial.get("visualTarget"):
+            raise DesktopError("Capture a tight screen region with one bright round practice target first.")
+        if focus_hwnd is not None and focus_hwnd!=initial["foregroundHwnd"]:
+            raise DesktopError("Practice target window mismatch.")
     has_uia=any(step["action"] in {"invoke","set_value"} for step in steps)
     if screen and has_uia:raise DesktopError("UIA requires a window snapshot.")
     background=has_uia and all(step["action"] in {"invoke","set_value","wait_ms"} for step in steps)
@@ -701,10 +747,19 @@ def perform(client,args,destination,paste_text=None):
     expected_hwnd=initial.get("foregroundHwnd") if screen else hwnd
     if screen and expected_pid is None and any(step["action"]!="wait_ms" for step in steps):
         raise DesktopError("Screen snapshot has no verified foreground. Capture again.")
+    def check_practice():
+        stop.check()
+        info=foreground_info()
+        if (any(info[k]!=initial[k] for k in ("foregroundHwnd","foregroundPid","foregroundTitle"))
+                or screen_geometry(expected_hwnd)!=initial.get("screenGeometry")):
+            raise DesktopError("Practice window changed.", clicksSent=len(points))
+        if identity(expected_hwnd)[1]["class"]=="#32770":
+            raise DesktopError("Practice clicks are unavailable in dialogs.", clicksSent=len(points))
+
     def screen_focus():
-        if focus_hwnd is not None:
-            current=focus_screen(focus_hwnd)
-        else:current=foreground_info()
+        if repeat:check_practice()
+        elif focus_hwnd is not None:
+            focus_screen(focus_hwnd)
         screen_guard(expected_pid=expected_pid, expected_hwnd=expected_hwnd)
     def focus():
         stop.check()
@@ -716,10 +771,13 @@ def perform(client,args,destination,paste_text=None):
     def verify(point):
         stop.check()
         if screen:
-            screen_focus();screen_guard(point,expected_pid=expected_pid,expected_hwnd=expected_hwnd);return
+            screen_focus()
+            if initial.get("screenGeometry") and initial["screenGeometry"]!=screen_geometry(expected_hwnd):
+                raise DesktopError("Window moved or DPI changed. Capture again.")
+            screen_guard(point,expected_pid=expected_pid,expected_hwnd=expected_hwnd);return
         focus()
         if not covered_by_target(hwnd,point):
-            bring_for_gesture(initial);stop.check()
+            bring_for_gesture(initial,force=True);stop.check()
             if not covered_by_target(hwnd,point):raise occlusion_error(point, hwnd)
     def key(value):
         if screen and normalize_shortcut(value)=="alt+tab" and focus_hwnd is None:
@@ -737,8 +795,7 @@ def perform(client,args,destination,paste_text=None):
             if screen and (focus_hwnd is not None or any(step["action"]!="wait_ms" for step in steps)):
                 screen_focus()
             # Compare the actual clean UI immediately before and after the batch.
-            baseline_path=destination.with_name(destination.stem+"-before.json")
-            baseline=capture(None,hwnd,baseline_path,native_region=initial["region"] if screen else None,
+            baseline,baseline_image=capture_frame(hwnd,native_region=initial["region"] if screen else None,
                              zoom=screen and initial.get("zoom",False),allow_foreground=not background)
             index=0
             while index<len(steps):
@@ -746,7 +803,29 @@ def perform(client,args,destination,paste_text=None):
                 stop.check()
                 if not screen:check_window(initial)
                 action=step["action"]
-                if action in {"invoke","set_value"}:
+                if action=="repeat_targets":
+                    def read_target():
+                        check_practice()
+                        _,frame=read_frame(0,native_region=initial["region"])
+                        check_practice()
+                        return frame
+
+                    def verify_target(point):
+                        verify(point)
+                        hit=win32gui.WindowFromPoint(tuple(point))
+                        if not hit or win32gui.GetAncestor(hit,2)!=expected_hwnd:
+                            raise DesktopError("Practice area obstructed.", clicksSent=len(points))
+                        check_practice()
+
+                    def send_target(pixel):
+                        point=screen_point(initial,pixel)
+                        click(point,"left",1,stop,verify_target)
+                        points.append(point)
+
+                    check_practice()
+                    tracking=visual_targets.track(initial["visualTarget"],baseline_image,
+                        step["count"],read_target,send_target,stop,DesktopError)
+                elif action in {"invoke","set_value"}:
                     group=[step]
                     while index<len(steps) and steps[index]["action"] in {"invoke","set_value"}:
                         group.append(steps[index]);index+=1
@@ -764,7 +843,7 @@ def perform(client,args,destination,paste_text=None):
                         if action=="click":
                             def verify_click(target_point):
                                 verify(target_point)
-                                element, parent = element_from_point(target_point, stop)
+                                element, parent = element_from_point(target_point, stop, step.get("expect"))
                                 verify_expected_element(step.get("expect"), element, parent,
                                     index=index-1, remaining=len(steps)-index,
                                     pixel=step["pixel"], point=target_point)
@@ -773,10 +852,10 @@ def perform(client,args,destination,paste_text=None):
                             click(point,step.get("button","left"),step.get("clicks",1),stop,verify_click)
                         else:scroll(point,step["direction"],step["amount"],stop,verify)
                         points.append(point)
-                    if not screen:stop.pause(.04)
+                    if not screen and index<len(steps) and steps[index]["action"]!="wait_ms":stop.pause(.04)
                 elif action=="shortcut":key(step["key"])
                 elif action=="clipboard_image":
-                    focus();clipboard_image(step["path"])
+                    focus();clipboard_image(step["path"],stop,focus)
                 elif action in {"keys","paste"}:
                     text=step["text"]
                     if not text or any(not char.isprintable() and char not in "\n\t" for char in text):raise DesktopError("Invalid text input.")
@@ -791,9 +870,10 @@ def perform(client,args,destination,paste_text=None):
                     except Exception:restored=False
                 if screen and focus_hwnd is not None:screen_focus()
                 try:
-                    after=capture(None,hwnd,destination,require_foreground=not background and not screen,
+                    after,after_image=capture_frame(hwnd,require_foreground=not background and not screen,
                                   allow_foreground=not background,native_region=initial["region"] if screen else None,
-                                  zoom=screen and initial.get("zoom",False),stabilize=stop)
+                                  zoom=screen and initial.get("zoom",False),stabilize=stop,
+                                  fast=steps[-1]["action"] in {"click","wait_ms","scroll","repeat_targets"})
                     if screen and focus_hwnd is not None and not related_window(focus_hwnd,after["foregroundHwnd"]):
                         raise DesktopError("The focused app changed before the final capture.")
                 except DesktopError:
@@ -804,13 +884,26 @@ def perform(client,args,destination,paste_text=None):
                     except Exception:restored=False
                 stop.check()
     except Stopped as error:
-        raise DesktopError(str(error)) from error
+        raise DesktopError(str(error), **({"clicksSent":len(points)} if repeat else {})) from error
+    except DesktopError as error:
+        if repeat:error.evidence["clicksSent"]=len(points)
+        raise
     if closed:
         VISUAL_SESSION.close()
         return {"action":args.action,"closed":True,"overlay":overlay.result,
                 **({"clickedElement":clicked_elements[-1]} if clicked_elements else {})}
-    result={"action":args.action,"after":str(destination),"originBefore":initial["origin"],"originAfter":after["origin"],"scaleBefore":initial["scale"],"scaleAfter":after["scale"],"captureMethodAfter":after["captureMethod"],"uia":uia_results,"overlay":overlay.result,**{key:after[key] for key in ("hwnd","target","region","origin","scale","pixelScale","size","image")}}
-    result.update(frame_diff(baseline,after,baseline_path.with_suffix(".jpg"),destination.with_suffix(".jpg")))
+    marked = points[-1:] if repeat else points
+    marked = marked if args.action=="batch" and getattr(args,"annotate",True) else []
+    grid = args.action=="batch" and getattr(args,"grid",not (repeat or (getattr(args,"compact",False) and after.get("zoom"))))
+    difference=frame_diff(baseline,after,baseline_image,after_image)
+    if frame_callback is not None:
+        frame_callback(after_image)
+    publish_image(after,after_image,destination,points=marked,grid=grid)
+    result={"action":args.action,"after":str(destination),"originBefore":initial["origin"],"originAfter":after["origin"],"scaleBefore":initial["scale"],"scaleAfter":after["scale"],"captureMethodAfter":after["captureMethod"],"uia":uia_results,"overlay":overlay.result,**{key:after[key] for key in ("hwnd","target","region","origin","scale","pixelScale","size","image","inlineFriendly")}}
+    result.update(difference)
+    if tracking:result.update(tracking)
+    if "visualTarget" in after:result["visualTarget"]=after["visualTarget"]
+    if "displayImage" in after:result["displayImage"]=after["displayImage"]
     if screen:result.update({key:after[key] for key in ("foregroundHwnd","foregroundPid","foregroundProcess","foregroundTitle")})
     if points:
         result["lastClickScreen"]=points[-1]
@@ -820,14 +913,7 @@ def perform(client,args,destination,paste_text=None):
         if len(clicked_elements) > 1:
             result["clickedElements"] = clicked_elements
     if args.action == "batch":
-        marked = points if getattr(args,"annotate",True) else []
-        grid = getattr(args,"grid",True)
-        if marked or grid:
-            display,_ = annotate_image(destination.with_suffix(".jpg"),after,marked,grid=grid)
-            result["displayImage"] = display.name
-        result["grid"] = grid
-        if grid:
-            result["gridInterval"] = 50 if after.get("zoom") else 100
+        result.update(grid_fields(after,grid))
     if has_uia:
         result["foregroundRestored"]=restored
         if not restored:result["warning"]="UIA completed; prior foreground could not be restored."

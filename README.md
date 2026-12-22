@@ -1,6 +1,6 @@
 <h1><img src="assets/icon-toast.png" width="40" height="40" alt="Agent Kit logo"> Agent Kit</h1>
 
-![Release v0.7.0](https://img.shields.io/badge/release-v0.7.0-2563eb)
+![Release v0.10.0](https://img.shields.io/badge/release-v0.10.0-2563eb)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078d4)
 ![Python 3.13 / 3.14](https://img.shields.io/badge/Python-3.13%20%7C%203.14-3776ab)
 ![License MIT](https://img.shields.io/badge/license-MIT-green)
@@ -27,7 +27,7 @@ flowchart TD
 
 | Component | Implementation |
 | --- | --- |
-| Plugin manifest | `plugin.json`, native Antigravity plugin version 0.7.0 |
+| Plugin manifest | `plugin.json`, native Antigravity plugin version 0.10.0 |
 | Desktop MCP | `scripts/broker.py`, local stdio, 10 tools |
 | Lifecycle hooks | One named hook configuration with two events in `hooks.json` |
 | Runtime | uv-locked Python 3.13.6 and Windows MCP Python 3.14.11 |
@@ -38,10 +38,10 @@ flowchart TD
 
 | Metric | Validated baseline |
 | --- | ---: |
-| Gemma 3 rule and skill Markdown | 973 tokens |
+| Gemma 3 rule and skill Markdown | 957 tokens |
 | Desktop tool-name allowance | 47 tokens |
 | Figma tool-name allowance | 429 tokens |
-| **Base total** | **1,449 / 1,460 tokens** |
+| **Base total** | **1,433 / 1,460 tokens** |
 | Figma eager tools (`figmaEager`) | 0 |
 
 The baseline combines local Gemma 3 tokenizer counts for the Markdown with the recorded conservative name allowances. Actual conversation usage depends on the model, installed integrations, tool schemas and invoked skills. Figma remains a separately configured, lazy integration.
@@ -85,7 +85,7 @@ $agy = "$env:USERPROFILE\.gemini\bin\agy.exe"
 & $agy plugin list --json
 ```
 
-Expected components for v0.7.0 are `hooks: 1`, `skills: 4`, `rules: 1`, `mcpServers: 1` and an empty `findings` array. One named hook configuration contains both active lifecycle events.
+Expected components for v0.10.0 are `hooks: 1`, `skills: 4`, `rules: 1`, `mcpServers: 1` and an empty `findings` array. One named hook configuration contains both active lifecycle events.
 
 ### Workspace-only development
 
@@ -115,7 +115,17 @@ For source-mode desktop and Office scripts, use `uv run --locked python scripts/
 
 Use `windows` to identify the target, `capture(hwnd=0, focus_hwnd=...)` for interactive screen work, or `capture(hwnd=...)` for window snapshots. Images are JPEG at up to 1280 pixels wide. Use the returned `scale` and `pixelScale` for coordinate mapping.
 
-Capture and batch display images include pixel rulers and a subtle grid (100 px, or 50 px for a cropped region). Pass `grid: false` for an unmarked capture; batch click markers remain controlled by `annotate`. Raw images are used for frame differences. Click and batch click steps accept optional `expect` text matched against UIA name, automation ID or control type (including the immediate interactive parent). An unmatched expectation stops remaining steps before input. Clicks report the observed `clickedElement` when available.
+For aim practice, the desktop skill selects a single local tracking batch automatically. Capture only the playfield with `compact: true` and a screen `region`. If `visualTarget` appears and the task is to hit moving practice circles, pass the capture ID to `batch` with `steps: [{"action":"repeat_targets","count":10}]`. Check the score separately. The returned `clicksSent` counts inputs, not hits.
+
+Tracking requires one isolated bright colored circle on a mostly uniform background, a fresh crop, two consistent frames per click and unchanged foreground, title, geometry and DPI. It stops on unexpected changes, Esc, a missing next target for 1.25 seconds or a 12-second tracking deadline. Each batch accepts 1–20 clicks. Never use this for controls, approvals, sensitive actions or verification challenges. A failed batch may have sent some clicks. Inspect the current state before continuing.
+
+`region_space` defaults to `auto`. Image pixels take precedence. A rectangle that fits only the native primary screen uses native pixels. Choose `native` or `image` to disambiguate. Compact crops and tracking batches omit the grid by default. Explicit grid settings win. Cropped JPEGs target 9,000 bytes, using quality 36 for near misses after quality 45. Dense images may still exceed the budget. `brokerMs` measures processing before reply serialization. Tracking also reports `frames`, `trackingMs` and `detectMs` locally.
+
+By default, full capture and batch display images include pixel rulers and a subtle grid (100 px, or 50 px for a cropped region). Pass `grid: false` for an unmarked capture; batch click markers remain controlled by `annotate`. Raw images are used for frame differences. Click and batch click steps accept optional `expect` text matched against UIA name, automation ID or control type (including the immediate interactive parent). An unmatched expectation stops remaining steps before input. Clicks report the observed `clickedElement` when available.
+
+The desktop skill prefers `compact: true` for capture and batch. This omits local file references, titles, timestamps, duplicate transforms and empty UIA results. The image, snapshot ID, pixel mapping and safety signals remain available. Omit the flag for the full response. Re-capture after moving a window or changing display scale. Clipboard images are limited to 32 megapixels.
+
+Broker snapshots expire for input after 120 seconds. On tool calls at most once every ten minutes, the broker removes snapshot JSON, JPEG and PNG files with 32-character lowercase hex IDs older than one hour. The point worker exits after 35 seconds of inactivity.
 
 Physical input requires a verified foreground target and a fresh snapshot. A failed foreground restoration stops input. UIA actions can operate without physical input when supported. Press **Esc** physically to stop a desktop session. The visual progress indicator has a 35-second idle lease. End a session explicitly with `batch(end_session=true, steps=[])`.
 

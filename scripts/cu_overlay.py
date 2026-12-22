@@ -141,8 +141,10 @@ class VisualLease:
         if self.timer:self.timer.cancel();self.timer=None
         overlay,stop=self.overlay,self.stop
         self.overlay=self.stop=None
-        if overlay:overlay.__exit__(None,None,None)
-        if stop:stop.__exit__(None,None,None)
+        try:
+            if overlay:overlay.__exit__(None,None,None)
+        finally:
+            if stop:stop.__exit__(None,None,None)
 
     def close(self):
         with self.lock:self._clear()
@@ -158,6 +160,9 @@ class VisualLease:
 
     def _watch_escape(self,stop):
         while not stop.stopped.wait(.05):
+            if not stop.thread.is_alive():
+                stop.stopped.set()
+                break
             with self.lock:
                 if self.stop is not stop:return
         with self.lock:
@@ -187,7 +192,9 @@ class VisualLease:
             stop,overlay=self.stop,self.overlay
         failed=True
         try:
+            stop.check()
             yield stop,overlay
+            stop.check()
             failed=False
         finally:
             with self.lock:

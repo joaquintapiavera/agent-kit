@@ -59,19 +59,18 @@ class CUProgress:
         evidence["foregroundChanged"]=previous is not None and process!=previous
         self.last_foreground=process
 
-    def fingerprint(self,path,evidence):
-        with Image.open(path) as image:
-            if evidence.get("hwnd")==0:
-                # The bottom chrome/taskbar is irrelevant to progress.
-                region=evidence["region"]
-                from desktop import screen_work_bottom
-                bottom=screen_work_bottom()
-                cut=max(1,min(image.height,round((bottom-region[1])/evidence["pixelScale"][1])))
-                image=image.crop((0,0,image.width,cut))
-            gray=image.convert("L").resize((32,18),Image.Resampling.BOX)
-            return hashlib.sha256(bytes(value//16 for value in gray.getdata())).digest()
+    def fingerprint(self,image,evidence):
+        if evidence.get("hwnd")==0:
+            # The bottom chrome/taskbar is irrelevant to progress.
+            region=evidence["region"]
+            from desktop import screen_work_bottom
+            bottom=screen_work_bottom()
+            cut=max(1,min(image.height,round((bottom-region[1])/evidence["pixelScale"][1])))
+            image=image.crop((0,0,image.width,cut))
+        gray=image.convert("L").resize((32,18),Image.Resampling.BOX)
+        return hashlib.sha256(bytes(value//16 for value in gray.getdata())).digest()
 
-    def observe(self,evidence,path):
+    def observe(self,evidence,image):
         signature=(evidence.get("foregroundPid",evidence.get("hwnd")),tuple(evidence.get("region",())))
         if signature!=self.signature:
             self.signature=signature
@@ -87,7 +86,7 @@ class CUProgress:
                 self.last_click=click
         else:
             self.stagnant=self.repeated=0;self.last_click=None
-        state=self.fingerprint(path,evidence)
+        state=self.fingerprint(image,evidence)
         self.states=(self.states+[state])[-6:]
         alternating=len(self.states)>=3 and self.states[-1]==self.states[-3] and self.states[-1]!=self.states[-2]
         self.oscillating=self.oscillating+1 if alternating else 0

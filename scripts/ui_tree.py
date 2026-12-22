@@ -1,5 +1,8 @@
 """Bounded, read-only UI Automation for a verified top-level window."""
+import atexit
 import json
+import queue
+import threading
 import subprocess
 import sys
 import time
@@ -7,7 +10,12 @@ from ctypes.wintypes import POINT
 from pathlib import Path
 import win32gui
 
-from desktop import DesktopError, identity, window_state
+if __name__ == "__main__" and sys.argv[1:2] in (["point"], ["point-worker"]):
+    # Point queries need physical coordinates, but no imaging or process inventory.
+    import ctypes
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+else:
+    from desktop import DesktopError, identity, window_state, GEOMETRY
 
 TYPES = {50000:"Button",50002:"CheckBox",50003:"ComboBox",50004:"Edit",
          50005:"Hyperlink",50007:"ListItem",50011:"MenuItem",50013:"RadioButton",50019:"TabItem"}
@@ -32,7 +40,7 @@ def inspect_tree(hwnd):
 def act_many(hwnd,steps,stop):
     before=identity(hwnd)[1]
     proc=subprocess.Popen([sys.executable,"-B",str(Path(__file__).resolve()),str(hwnd),"action"],
-        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,encoding="utf-8",
+        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,encoding="utf-8",
         creationflags=subprocess.CREATE_NO_WINDOW)
     try:
         proc.stdin.write(json.dumps(steps));proc.stdin.close()
@@ -43,7 +51,7 @@ def act_many(hwnd,steps,stop):
                 raise DesktopError("UIA action timed out.")
             stop.pause(.02)
         if proc.returncode:
-            raise DesktopError("UIA action failed or control was ambiguous/unavailable: "+proc.stderr.read()[-400:])
+            raise DesktopError("UIA action failed or control was ambiguous/unavailable.")
         stop.check()
         if any(identity(hwnd)[1][key]!=before[key] for key in ("pid","started","class")):
             raise DesktopError("The UI Automation target changed.")
@@ -53,40 +61,157 @@ def act_many(hwnd,steps,stop):
         if proc.poll() is None:proc.kill();proc.wait()
 
 
-def element_from_point(point, stop):
-    """Bound possibly hung UIA providers in a disposable process."""
-    try:
-        proc = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()),
-                                 "point", *map(str, point)],
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW)
-    except OSError:
-        return None, None
-    try:
-        deadline = time.monotonic() + 3.0
-        while proc.poll() is None:
-            stop.check()
-            if time.monotonic() >= deadline:
-                return None, None
-            stop.pause(.02)
-        if proc.returncode:
+class PointWorker:
+    def __init__(self):
+        self.process = None
+        self.job = None
+        self.reader = None
+        self.lock = threading.RLock()
+        self.timer = None
+
+    def close(self):
+        with self.lock:
+            if self.timer:
+                self.timer.cancel()
+                self.timer = None
+            process, self.process = self.process, None
+            reader, self.reader = self.reader, None
+            job, self.job = self.job, None
+            if job is not None:
+                job.Close()
+            if process is not None:
+                if process.poll() is None:
+                    process.kill()
+                try:
+                    process.wait(timeout=.5)
+                except subprocess.TimeoutExpired:
+                    return
+                finally:
+                    process.stdin.close()
+                    if reader is None:
+                        process.stdout.close()
+                    elif reader.is_alive():
+                        reader.join(.2)
+
+    def _expire(self):
+        with self.lock:
+            if self.timer is threading.current_thread():
+                self.close()
+
+    def start(self):
+        with self.lock:
+            self._start()
+            if self.timer:
+                self.timer.cancel()
+            self.timer = threading.Timer(35, self._expire)
+            self.timer.daemon = True
+            self.timer.start()
+
+    def _start(self):
+        if self.process is not None and self.process.poll() is None:
+            return
+        self.close()
+        import win32api
+        import win32con
+        import win32job
+        try:
+            self.job = win32job.CreateJobObject(None, "")
+            limits = win32job.QueryInformationJobObject(self.job, win32job.JobObjectExtendedLimitInformation)
+            limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            win32job.SetInformationJobObject(self.job, win32job.JobObjectExtendedLimitInformation, limits)
+            self.process = subprocess.Popen(
+                [sys.executable, "-B", str(Path(__file__).resolve()), "point-worker"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW)
+            handle = win32api.OpenProcess(win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE,
+                                          False, self.process.pid)
+            try:
+                win32job.AssignProcessToJobObject(self.job, handle)
+            finally:
+                handle.Close()
+            self.responses = queue.Queue()
+            self.start_time = time.monotonic()
+            self.ready = threading.Event()
+            process, responses = self.process, self.responses
+            ready = self.ready
+            def read_responses():
+                try:
+                    if process.stdout.readline().strip() != "ready":
+                        return
+                    ready.set()
+                    for line in process.stdout:
+                        responses.put(line)
+                finally:
+                    process.stdout.close()
+                    responses.put(None)
+            reader = threading.Thread(target=read_responses, daemon=True)
+            reader.start()
+            self.reader = reader
+        except Exception:
+            self.close()
+            raise
+
+    def query(self, point, stop, timeout, include_parent=True):
+        with self.lock:
+            return self._query(point, stop, timeout, include_parent)
+
+    def _query(self, point, stop, timeout, include_parent=True):
+        deadline = time.monotonic() + timeout
+        try:
+            self.start()
+        except Exception:
             return None, None
-        result = json.loads(proc.stdout.read())
-        return result["element"], result["parent"]
-    except (OSError, ValueError, KeyError):
+        try:
+            # No outstanding request while COM starts. A short optional lookup
+            # can expire without repeatedly killing a healthy cold worker.
+            while not self.ready.wait(.01):
+                stop.check()
+                now = time.monotonic()
+                if self.process.poll() is not None or now-self.start_time >= 3:
+                    self.close()
+                    return None, None
+                if now >= deadline:
+                    return None, None
+            stop.check()
+            self.process.stdin.write(json.dumps([point, include_parent]) + "\n")
+            self.process.stdin.flush()
+            while time.monotonic() < deadline:
+                stop.check()
+                try:
+                    line = self.responses.get(timeout=min(.01, max(0, deadline-time.monotonic())))
+                except queue.Empty:
+                    continue
+                if line is None or time.monotonic() >= deadline:
+                    break
+                result = json.loads(line)
+                return result["element"], result["parent"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        except BaseException:
+            self.close()
+            raise
+        self.close()
         return None, None
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
-        proc.stdout.close()
 
 
-def read_point(x, y):
+POINT_WORKER = PointWorker()
+atexit.register(POINT_WORKER.close)
+
+
+def element_from_point(point, stop, expect=None):
+    return POINT_WORKER.query(point, stop, 3.0 if expect is not None else .25, include_parent=expect is not None)
+
+
+def point_automation():
     import comtypes.client
     import win32api
     module = comtypes.client.GetModule(str(Path(win32api.GetSystemDirectory())/"UIAutomationCore.dll"))
     automation = comtypes.client.CreateObject(module.CUIAutomation, interface=module.IUIAutomation)
+    return module, automation
+
+
+def read_point(x, y, context=None, *, include_parent=True):
+    module, automation = context or point_automation()
     element = automation.ElementFromPoint(POINT(x, y))
     if not element:
         return {"element": None, "parent": None}
@@ -101,6 +226,8 @@ def read_point(x, y):
                 "controlType": control_types.get(kind) or str(item.CurrentLocalizedControlType or "")[:160]}
 
     result = {"element": details(element), "parent": None}
+    if not include_parent:
+        return result
     try:
         parent = automation.ControlViewWalker.GetParentElement(element)
         if parent and (parent.CurrentControlType in TYPES or any(
@@ -117,16 +244,17 @@ def read_point(x, y):
 
 
 def read(hwnd, actions=None):
-    import comtypes.client
-    import win32api
-    module = comtypes.client.GetModule(str(Path(win32api.GetSystemDirectory())/"UIAutomationCore.dll"))
-    automation = comtypes.client.CreateObject(module.CUIAutomation, interface=module.IUIAutomation)
+    module, automation = point_automation()
     walker = automation.ControlViewWalker
     request=automation.CreateCacheRequest()
     request.TreeScope=1  # TreeScope_Element
     for property_id in (30001,30003,30005,30010,30022):
         request.AddProperty(property_id)
     state=window_state(hwnd)
+    def verify_geometry():
+        current=window_state(hwnd)
+        if any(current[k]!=state[k] for k in GEOMETRY):
+            raise DesktopError("Window moved or DPI changed during UI Automation.")
     left,top,right,bottom=state["region"]
     traversals=0
 
@@ -160,11 +288,11 @@ def read(hwnd, actions=None):
 
     nodes,elements,truncated=traversal()
     if not actions:
-        if window_state(hwnd)["region"]!=state["region"]:raise DesktopError("Window moved during UI Automation.")
+        verify_geometry()
         return {"hwnd":hwnd,"origin":[left,top],"scale":1,"nodes":nodes,"truncated":truncated}
     results=[]
     for action in actions:
-        if window_state(hwnd)["region"]!=state["region"]:raise DesktopError("Window moved during UI Automation.")
+        verify_geometry()
         def matching():
             found=[]
             for element in elements.get(action["name"],[]):
@@ -195,7 +323,17 @@ def read(hwnd, actions=None):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "point":
+    if sys.argv[1] == "point-worker":
+        context = point_automation()
+        print("ready", flush=True)
+        for line in sys.stdin:
+            try:
+                point, include_parent = json.loads(line)
+                result = read_point(*point, context=context, include_parent=include_parent)
+                print(json.dumps(result, ensure_ascii=True), flush=True)
+            except Exception:
+                break
+    elif sys.argv[1] == "point":
         print(json.dumps(read_point(*map(int, sys.argv[2:4])), ensure_ascii=True))
     else:
         print(json.dumps(read(int(sys.argv[1]),json.load(sys.stdin) if len(sys.argv)>2 else None),ensure_ascii=True))
