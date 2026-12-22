@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 import time
+from ctypes.wintypes import POINT
 from pathlib import Path
 import win32gui
 
@@ -50,6 +51,69 @@ def act_many(hwnd,steps,stop):
         return results
     finally:
         if proc.poll() is None:proc.kill();proc.wait()
+
+
+def element_from_point(point, stop):
+    """Bound possibly hung UIA providers in a disposable process."""
+    try:
+        proc = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()),
+                                 "point", *map(str, point)],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW)
+    except OSError:
+        return None, None
+    try:
+        deadline = time.monotonic() + 3.0
+        while proc.poll() is None:
+            stop.check()
+            if time.monotonic() >= deadline:
+                return None, None
+            stop.pause(.02)
+        if proc.returncode:
+            return None, None
+        result = json.loads(proc.stdout.read())
+        return result["element"], result["parent"]
+    except (OSError, ValueError, KeyError):
+        return None, None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+
+
+def read_point(x, y):
+    import comtypes.client
+    import win32api
+    module = comtypes.client.GetModule(str(Path(win32api.GetSystemDirectory())/"UIAutomationCore.dll"))
+    automation = comtypes.client.CreateObject(module.CUIAutomation, interface=module.IUIAutomation)
+    element = automation.ElementFromPoint(POINT(x, y))
+    if not element:
+        return {"element": None, "parent": None}
+
+    control_types = {getattr(module, name): name[4:-13]
+                     for name in dir(module) if name.startswith("UIA_") and name.endswith("ControlTypeId")}
+
+    def details(item):
+        kind = item.CurrentControlType
+        return {"name": str(item.CurrentName or "")[:512],
+                "automationId": str(item.CurrentAutomationId or "")[:512],
+                "controlType": control_types.get(kind) or str(item.CurrentLocalizedControlType or "")[:160]}
+
+    result = {"element": details(element), "parent": None}
+    try:
+        parent = automation.ControlViewWalker.GetParentElement(element)
+        if parent and (parent.CurrentControlType in TYPES or any(
+                parent.GetCurrentPropertyValue(prop) is True for prop in
+                (module.UIA_IsInvokePatternAvailablePropertyId,
+                 module.UIA_IsSelectionItemPatternAvailablePropertyId,
+                 module.UIA_IsTogglePatternAvailablePropertyId,
+                 module.UIA_IsValuePatternAvailablePropertyId,
+                 module.UIA_IsExpandCollapsePatternAvailablePropertyId))):
+            result["parent"] = details(parent)
+    except Exception:
+        pass
+    return result
 
 
 def read(hwnd, actions=None):
@@ -131,4 +195,7 @@ def read(hwnd, actions=None):
 
 
 if __name__ == "__main__":
-    print(json.dumps(read(int(sys.argv[1]),json.load(sys.stdin) if len(sys.argv)>2 else None),ensure_ascii=True))
+    if sys.argv[1] == "point":
+        print(json.dumps(read_point(*map(int, sys.argv[2:4])), ensure_ascii=True))
+    else:
+        print(json.dumps(read(int(sys.argv[1]),json.load(sys.stdin) if len(sys.argv)>2 else None),ensure_ascii=True))

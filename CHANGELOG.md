@@ -4,6 +4,12 @@ All notable changes to Agent Kit are documented here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
+- Add optional pixel rulers and subtle grid guides to capture and batch display images.
+- Report UI Automation elements under clicks and abort remaining batch steps when an expected control does not match.
+- Preserve raw frame comparison, snapshot transforms, and the ten-tool broker.
+
 ## [0.6.0] - 2026-12-22
 
 - Allow guarded input in same-process and root-owned modal windows, with structured target diagnostics.

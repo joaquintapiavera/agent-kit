@@ -10,6 +10,7 @@ import queue
 import re
 import threading
 import time
+import unicodedata
 
 from PIL import Image, ImageGrab, ImageChops, ImageDraw
 import psutil
@@ -485,8 +486,26 @@ def screen_work_bottom():
     return max(0,bottom)
 
 
-def annotate_image(path,after,points):
+def draw_coordinate_grid(image, interval):
+    draw = ImageDraw.Draw(image, "RGBA")
+    width, height = image.size
+    for x in range(0, width, interval):
+        draw.line((x, 0, x, 7), fill=(255, 255, 255, 145))
+        draw.text((x + 2, 1), str(x), fill=(255, 255, 255, 190),
+                  stroke_width=1, stroke_fill=(0, 0, 0, 145))
+    for y in range(interval, height, interval):
+        draw.line((0, y, 7, y), fill=(255, 255, 255, 145))
+        draw.text((2, y + 2), str(y), fill=(255, 255, 255, 190),
+                  stroke_width=1, stroke_fill=(0, 0, 0, 145))
+        for x in range(interval, width, interval):
+            draw.line((x-3, y, x+3, y), fill=(255, 255, 255, 48))
+            draw.line((x, y-3, x, y+3), fill=(0, 0, 0, 48))
+
+
+def annotate_image(path,after,points,*,grid=False):
     with Image.open(path) as source:image=source.convert("RGB")
+    if grid:
+        draw_coordinate_grid(image, 50 if after.get("zoom") else 100)
     draw=ImageDraw.Draw(image);mapped=[]
     for number,point in enumerate(points,1):
         x,y=[round((value-origin)/factor) for value,origin,factor in zip(point,after["origin"],after["pixelScale"])]
@@ -640,17 +659,36 @@ def clipboard_image(value):
         win32gui.DestroyWindow(owner)
 
 
+def normalized_label(value):
+    return "".join(char for char in unicodedata.normalize("NFKD", value.casefold())
+                   if not unicodedata.combining(char))
+
+
+def verify_expected_element(expected, element, parent, *, index, remaining, pixel, point):
+    if expected is None:
+        return
+    label = normalized_label(expected)
+    if label and any(label in normalized_label(item.get(key, ""))
+                     for item in (element, parent) if item
+                     for key in ("name", "automationId", "controlType")):
+        return
+    raise DesktopError("Expected click control not found; batch stopped before mouse input.",
+                       abortedStepIndex=index, remainingStepsSkipped=remaining,
+                       expected=expected, actualElement=element, pixel=list(pixel),
+                       screenPoint=list(point))
+
+
 def perform(client,args,destination,paste_text=None):
     from contextlib import contextmanager
     from native_input import EscapeStop,Stopped,click,drag,scroll,shortcut,type_text,normalize_shortcut
-    from ui_tree import act_many
+    from ui_tree import act_many, element_from_point
     from cu_overlay import Overlay,VISUAL_SESSION
     initial=load_snapshot(args.snapshot)
     hwnd=initial["hwnd"]
     screen=hwnd==0
     focus_hwnd=getattr(args,"focus_hwnd",None)
     if focus_hwnd is not None and not screen:raise DesktopError("focus_hwnd requires a screen snapshot.")
-    steps=args.steps if args.action=="batch" else [dict(action=args.action,**({"pixel":args.pixel} if args.action=="click" else {"start":args.start,"end":args.end} if args.action=="drag" else {"text":paste_text if paste_text is not None else args.text_file.read_text(encoding="utf-8-sig")}))]
+    steps=args.steps if args.action=="batch" else [dict(action=args.action,**({"pixel":args.pixel,"expect":getattr(args,"expect",None)} if args.action=="click" else {"start":args.start,"end":args.end} if args.action=="drag" else {"text":paste_text if paste_text is not None else args.text_file.read_text(encoding="utf-8-sig")}))]
     has_uia=any(step["action"] in {"invoke","set_value"} for step in steps)
     if screen and has_uia:raise DesktopError("UIA requires a window snapshot.")
     background=has_uia and all(step["action"] in {"invoke","set_value","wait_ms"} for step in steps)
@@ -658,6 +696,7 @@ def perform(client,args,destination,paste_text=None):
     try:prior_pid=win32process.GetWindowThreadProcessId(prior)[1] if prior else None
     except win32gui.error:prior_pid=None
     restored=None;uia_results=[];closed=False;after=None;points=[]
+    clicked_elements=[]
     expected_pid=initial.get("foregroundPid") if screen else None
     expected_hwnd=initial.get("foregroundHwnd") if screen else hwnd
     if screen and expected_pid is None and any(step["action"]!="wait_ms" for step in steps):
@@ -722,7 +761,16 @@ def perform(client,args,destination,paste_text=None):
                         points.extend(endpoints)
                     else:
                         point=screen_point(initial,step["pixel"])
-                        if action=="click":click(point,step.get("button","left"),step.get("clicks",1),stop,verify)
+                        if action=="click":
+                            def verify_click(target_point):
+                                verify(target_point)
+                                element, parent = element_from_point(target_point, stop)
+                                verify_expected_element(step.get("expect"), element, parent,
+                                    index=index-1, remaining=len(steps)-index,
+                                    pixel=step["pixel"], point=target_point)
+                                verify(target_point)
+                                clicked_elements.append(element)
+                            click(point,step.get("button","left"),step.get("clicks",1),stop,verify_click)
                         else:scroll(point,step["direction"],step["amount"],stop,verify)
                         points.append(point)
                     if not screen:stop.pause(.04)
@@ -759,16 +807,27 @@ def perform(client,args,destination,paste_text=None):
         raise DesktopError(str(error)) from error
     if closed:
         VISUAL_SESSION.close()
-        return {"action":args.action,"closed":True,"overlay":overlay.result}
+        return {"action":args.action,"closed":True,"overlay":overlay.result,
+                **({"clickedElement":clicked_elements[-1]} if clicked_elements else {})}
     result={"action":args.action,"after":str(destination),"originBefore":initial["origin"],"originAfter":after["origin"],"scaleBefore":initial["scale"],"scaleAfter":after["scale"],"captureMethodAfter":after["captureMethod"],"uia":uia_results,"overlay":overlay.result,**{key:after[key] for key in ("hwnd","target","region","origin","scale","pixelScale","size","image")}}
     result.update(frame_diff(baseline,after,baseline_path.with_suffix(".jpg"),destination.with_suffix(".jpg")))
     if screen:result.update({key:after[key] for key in ("foregroundHwnd","foregroundPid","foregroundProcess","foregroundTitle")})
     if points:
         result["lastClickScreen"]=points[-1]
         result["lastClick"]=[round((value-origin)/factor) for value,origin,factor in zip(points[-1],after["origin"],after["pixelScale"])]
-        if args.action=="batch" and getattr(args,"annotate",True):
-            display,_=annotate_image(destination.with_suffix(".jpg"),after,points)
-            result["displayImage"]=display.name
+    if clicked_elements:
+        result["clickedElement"] = clicked_elements[-1]
+        if len(clicked_elements) > 1:
+            result["clickedElements"] = clicked_elements
+    if args.action == "batch":
+        marked = points if getattr(args,"annotate",True) else []
+        grid = getattr(args,"grid",True)
+        if marked or grid:
+            display,_ = annotate_image(destination.with_suffix(".jpg"),after,marked,grid=grid)
+            result["displayImage"] = display.name
+        result["grid"] = grid
+        if grid:
+            result["gridInterval"] = 50 if after.get("zoom") else 100
     if has_uia:
         result["foregroundRestored"]=restored
         if not restored:result["warning"]="UIA completed; prior foreground could not be restored."

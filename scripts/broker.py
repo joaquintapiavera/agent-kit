@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import win32gui
 
-from desktop import DesktopError, capture, perform, target, windows, foreground_info, focus_screen, related_window, image_path
+from desktop import DesktopError, capture, perform, target, windows, foreground_info, focus_screen, related_window, image_path, annotate_image
 from launch import APPS, launch, open_app
 from ui_tree import inspect_tree
 from native_input import normalize_shortcut, Stopped
@@ -21,9 +21,10 @@ from cu_progress import CUProgress,ProgressStop
 PROGRESS=CUProgress()
 
 POINT = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}
+EXPECT = {"type":"string", "minLength":1, "maxLength":160}
 SNAPSHOT = {"type": "string", "pattern": "^[a-f0-9]{32}$"}
 BATCH_STEPS = {
-    "click": {"pixel": POINT, "button": {"enum": ["left", "right"]}, "clicks": {"type":"integer","enum":[1,2]}},
+    "click": {"pixel": POINT, "button": {"enum": ["left", "right"]}, "clicks": {"type":"integer","enum":[1,2]}, "expect": EXPECT},
     "scroll": {"pixel": POINT, "direction": {"enum":["up","down"]}, "amount":{"type":"integer","minimum":1,"maximum":10}},
     "drag": {"start":POINT,"end":POINT},
     "invoke":{"name":{"type":"string","minLength":1,"maxLength":160}},
@@ -49,22 +50,22 @@ TOOLS = {
     "open_app": ("Resolve and open an installed app by name, with explicit user approval.", {"name":{"type":"string","minLength":1,"maxLength":100}}),
     "capture": ("Capture the primary screen (hwnd omitted or 0) or a window. Returns a JPEG and snapshot ID.",
                 {"hwnd": {"type": "integer", "minimum": 0},"target":{"enum":["screen","window"]},
-                 "focus_hwnd":{"type":"integer","minimum":1},"region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4}}),
+                 "focus_hwnd":{"type":"integer","minimum":1},"grid":{"type":"boolean","default":True},"region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4}}),
     "click": ("Left click an inspected image pixel from a fresh snapshot.",
-              {"snapshot": SNAPSHOT, "pixel": POINT}),
+              {"snapshot": SNAPSHOT, "pixel": POINT,"expect":EXPECT}),
     "drag": ("Drag between inspected image pixels within the target.",
              {"snapshot": SNAPSHOT, "start": POINT, "end": POINT}),
     "paste": ("Type Unicode text without changing the clipboard.",
               {"snapshot": SNAPSHOT, "text": {"type": "string", "minLength": 1, "maxLength": 32768}}),
     "batch": ("Run verified gestures or native UIA actions and return one image. Physical Escape cancels.",
               {"snapshot": SNAPSHOT,"end_session":{"type":"boolean"},"focus_hwnd":{"type":"integer","minimum":1},
-               "annotate":{"type":"boolean"}, "steps": {"type": "array", "minItems": 0, "maxItems": 20,
-                "items": {"oneOf": [schema({"action": {"const": action}, **fields}, ("button","clicks") if action=="click" else ())
+               "annotate":{"type":"boolean"}, "grid":{"type":"boolean","default":True}, "steps": {"type": "array", "minItems": 0, "maxItems": 20,
+                "items": {"oneOf": [schema({"action": {"const": action}, **fields}, ("button","clicks","expect") if action=="click" else ())
                                     for action, fields in BATCH_STEPS.items()]}}}),
 }
 
 
-OPTIONAL={"foreground":("hwnd",),"capture":("hwnd","target","focus_hwnd","region"),"batch":("end_session","focus_hwnd","annotate")}
+OPTIONAL={"foreground":("hwnd",),"capture":("hwnd","target","focus_hwnd","region","grid"),"click":("expect",),"batch":("end_session","focus_hwnd","annotate","grid")}
 
 
 def describe():
@@ -80,7 +81,7 @@ def validate_steps(steps,allow_empty=False):
         if not isinstance(action, str) or action not in BATCH_STEPS:
             raise DesktopError("Unknown batch step or unexpected parameters.")
         fields = {"action", *BATCH_STEPS[action]}
-        required = fields - {"button", "clicks"} if action == "click" else fields
+        required = fields - {"button", "clicks", "expect"} if action == "click" else fields
         if not required <= set(step) <= fields:
             raise DesktopError("Unknown batch step or unexpected parameters.")
         if action in {"click","scroll"}:
@@ -89,6 +90,8 @@ def validate_steps(steps,allow_empty=False):
                 raise DesktopError("Expected a pair of integer image coordinates.")
             if action == "click" and (step.get("button","left") not in ("left","right") or type(step.get("clicks",1)) is not int or step.get("clicks",1) not in (1,2)):
                 raise DesktopError("Invalid mouse button or click count.")
+            if action == "click" and "expect" in step:
+                validate_expect(step["expect"])
             if action == "scroll" and (step["direction"] not in ("up","down") or type(step["amount"]) is not int or not 1 <= step["amount"] <= 10):
                 raise DesktopError("Invalid scroll direction or amount.")
         elif action == "drag":
@@ -118,6 +121,11 @@ def validate_steps(steps,allow_empty=False):
         raise DesktopError("Limit a batch to 2000 key characters.")
 
 
+def validate_expect(value):
+    if not isinstance(value,str) or not value.strip() or len(value)>160 or not value.isprintable():
+        raise DesktopError("expect must be nonblank printable text, up to 160 characters.")
+
+
 def validate(name, arguments):
     if name not in TOOLS or not isinstance(arguments,dict):
         raise DesktopError("Unknown tool or unexpected parameters.")
@@ -138,6 +146,8 @@ def validate(name, arguments):
         if key == "steps":
             validate_steps(value,arguments.get("end_session") is True)
         if key=="end_session" and type(value) is not bool:raise DesktopError("Invalid end_session.")
+        if key=="expect":validate_expect(value)
+        if key=="grid" and type(value) is not bool:raise DesktopError("Invalid grid.")
         if key=="annotate" and type(value) is not bool:raise DesktopError("Invalid annotate.")
         if key=="focus_hwnd" and (type(value) is not int or value<1):raise DesktopError("Invalid focus_hwnd.")
         if key=="region" and (not isinstance(value,list) or len(value)!=4 or any(type(x) is not int for x in value)):
@@ -201,6 +211,11 @@ def call(name, arguments, state):
         else:
             VISUAL_SESSION.fresh()
             evidence=capture(None,hwnd,destination)
+        grid = arguments.get("grid",True)
+        evidence["grid"] = grid
+        if grid:
+            display,_ = annotate_image(destination.with_suffix(".jpg"),evidence,[],grid=True)
+            evidence.update(displayImage=display.name,gridInterval=50 if evidence.get("zoom") else 100)
     else:
         parameters = Namespace(action=name, snapshot=state / f"{arguments['snapshot']}.json",
             replace_clipboard=False, **{k: v for k, v in arguments.items() if k not in {"snapshot", "text"}})
@@ -229,7 +244,7 @@ def serve():
         reply = {"jsonrpc": "2.0", "id": message["id"]}
         if method == "initialize":
             reply["result"] = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
-                               "serverInfo": {"name": "agent-kit-desktop", "version": "0.6.0"}}
+                               "serverInfo": {"name": "agent-kit-desktop", "version": "0.7.0"}}
         elif method == "ping":
             reply["result"] = {}
         elif method == "tools/list":
