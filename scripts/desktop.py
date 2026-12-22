@@ -64,7 +64,9 @@ user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(GuiThreadInfo
 
 
 class DesktopError(RuntimeError):
-    pass
+    def __init__(self, message, **evidence):
+        super().__init__(message)
+        self.evidence = evidence
 
 
 def visible_bounds(hwnd):
@@ -219,38 +221,36 @@ def window_state(hwnd):
     }
 
 
-def related_window(hwnd,other):
-    if not other or not hwnd:return False
-    root=win32gui.GetAncestor(other,2) or other
-    if root==hwnd:return True
+def related_window(hwnd, other):
+    if not hwnd or not other:
+        return False
     try:
-        if win32process.GetWindowThreadProcessId(root)[1]!=win32process.GetWindowThreadProcessId(hwnd)[1]:
-            return False
-        owner=win32gui.GetWindow(root,win32con.GW_OWNER)
-        seen=set()
-        while owner and owner not in seen:
-            if owner==hwnd:return True
-            seen.add(owner);owner=win32gui.GetWindow(owner,win32con.GW_OWNER)
-        if win32gui.GetClassName(root)=="#32768":return True
-        return bool(win32gui.GetWindowLong(root,win32con.GWL_STYLE)&win32con.WS_POPUP)
-    except win32gui.error:return False
+        root = win32gui.GetAncestor(other, 2) or other
+        pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+        owner = win32gui.GetAncestor(hwnd, 3)
+        return (win32process.GetWindowThreadProcessId(root)[1] == pid
+                or bool(owner and owner == win32gui.GetAncestor(root, 3)))
+    except win32gui.error:
+        return False
 
 
 def covered_by_target(hwnd, point):
     hit = win32gui.WindowFromPoint(tuple(point))
-    return related_window(hwnd,hit)
-
-
-def occlusion_error(point):
-    hit=win32gui.WindowFromPoint(tuple(point))
-    if not hit:
-        return DesktopError("The requested point has no visible window.")
-    root=win32gui.GetAncestor(hit,2) or hit
     try:
-        process=psutil.Process(win32process.GetWindowThreadProcessId(root)[1]).name()
-    except (psutil.Error,OSError,win32gui.error):
-        process="unknown process"
-    return DesktopError(f"Point is covered by {process}: {win32gui.GetWindowText(root) or '(untitled)'}.")
+        screen_guard(point, expected_hwnd=hwnd,
+                     expected_pid=win32process.GetWindowThreadProcessId(hwnd)[1])
+    except DesktopError:
+        return False
+    return bool(hit)
+
+
+def occlusion_error(point, hwnd):
+    try:
+        screen_guard(point, expected_hwnd=hwnd,
+                     expected_pid=win32process.GetWindowThreadProcessId(hwnd)[1])
+    except DesktopError as error:
+        return error
+    return DesktopError("The window under the point changed. Capture again.")
 
 
 def bring_for_gesture(snapshot):
@@ -563,20 +563,81 @@ def closed_window(hwnd,stop):
     return False
 
 
-def screen_guard(point=None,*,switch_only=False,expected_pid=None):
-    handle=win32gui.WindowFromPoint(tuple(point)) if point is not None else win32gui.GetForegroundWindow()
-    root=win32gui.GetAncestor(handle,2) if handle else 0
-    if not root:raise DesktopError("No visible desktop input target.")
+def screen_guard(point=None, *, switch_only=False, expected_pid=None, expected_hwnd=None):
+    handle = win32gui.WindowFromPoint(tuple(point)) if point is not None else win32gui.GetForegroundWindow()
+    root = win32gui.GetAncestor(handle, 2) if handle else 0
+    evidence = dict(targetProcess=None, targetClass=None, targetHwnd=handle or None,
+                    expectedHwnd=expected_hwnd, expectedPid=expected_pid)
+    if not root:
+        raise DesktopError("No visible desktop input target.", **evidence)
     try:
-        pid=win32process.GetWindowThreadProcessId(root)[1]
-        name=psutil.Process(pid).name().casefold()
-    except (psutil.Error,win32gui.error):raise DesktopError("Could not verify desktop input target.")
-    agents={"antigravity.exe","antigravity ide.exe","codex.exe"}
-    if switch_only and name in agents:return
-    if name in agents|{"consent.exe","credentialuibroker.exe","logonui.exe","lockapp.exe"}:
-        raise DesktopError("Input into agent approval or protected system windows is blocked.")
-    if expected_pid is not None and pid!=expected_pid:
-        raise DesktopError(f"Desktop target changed to {name}. Focus the intended app and capture again.")
+        pid = win32process.GetWindowThreadProcessId(handle)[1]
+        name = psutil.Process(pid).name().casefold()
+        evidence.update(targetProcess=name, targetClass=win32gui.GetClassName(handle))
+        root_pid = win32process.GetWindowThreadProcessId(root)[1]
+        root_name = psutil.Process(root_pid).name().casefold()
+    except (psutil.Error, OSError, win32gui.error):
+        raise DesktopError("Could not verify desktop input target.", **evidence)
+    agents = {"antigravity.exe", "antigravity ide.exe", "codex.exe"}
+    protected = agents | {"consent.exe", "credentialuibroker.exe", "logonui.exe", "lockapp.exe"}
+    if switch_only and name in agents and root_name in agents:
+        return
+    if {name, root_name} & protected:
+        raise DesktopError("Input into agent approval or protected system windows is blocked.", **evidence)
+    if expected_pid is not None and not (
+            pid == expected_pid or (expected_hwnd and win32gui.IsWindow(expected_hwnd)
+            and win32process.GetWindowThreadProcessId(expected_hwnd)[1] == expected_pid
+            and related_window(expected_hwnd, root))):
+        raise DesktopError(f"Desktop target changed to {name}. Focus the intended app and capture again.", **evidence)
+
+
+IMAGE_FORMATS = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP", ".bmp": "BMP"}
+
+
+def image_path(value):
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise DesktopError("Invalid clipboard image path.")
+    path = Path(value)
+    if path.suffix.lower() not in IMAGE_FORMATS:
+        raise DesktopError("Clipboard image requires PNG, JPEG, WEBP or BMP.")
+    try:
+        path = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise DesktopError("Clipboard image file does not exist or is inaccessible.")
+    if not path.is_file() or path.suffix.lower() not in IMAGE_FORMATS:
+        raise DesktopError("Clipboard image requires an existing image file.")
+    return path
+
+
+def clipboard_image(value):
+    path = image_path(value)
+    try:
+        with Image.open(path, formats=[IMAGE_FORMATS[path.suffix.lower()]]) as image:
+            with io.BytesIO() as buffer:
+                image.convert("RGB").save(buffer, format="BMP")
+                dib = buffer.getvalue()[14:]
+    except (OSError, ValueError, Image.DecompressionBombError):
+        raise DesktopError("Could not decode clipboard image.")
+    # A real clipboard owner is required after EmptyClipboard.
+    owner = win32gui.CreateWindowEx(0, "STATIC", "", 0, 0, 0, 0, 0, 0, 0, 0, None)
+    try:
+        for attempt in range(10):
+            try:
+                win32clipboard.OpenClipboard(owner)
+                break
+            except win32gui.error:
+                if attempt == 9:
+                    raise DesktopError("Windows clipboard is busy.")
+                time.sleep(.02)
+        try:
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardData(win32con.CF_DIB, dib)
+        except win32gui.error as error:
+            raise DesktopError("Could not write the image to Windows clipboard.") from error
+        finally:
+            win32clipboard.CloseClipboard()
+    finally:
+        win32gui.DestroyWindow(owner)
 
 
 def perform(client,args,destination,paste_text=None):
@@ -598,29 +659,29 @@ def perform(client,args,destination,paste_text=None):
     except win32gui.error:prior_pid=None
     restored=None;uia_results=[];closed=False;after=None;points=[]
     expected_pid=initial.get("foregroundPid") if screen else None
+    expected_hwnd=initial.get("foregroundHwnd") if screen else hwnd
     if screen and expected_pid is None and any(step["action"]!="wait_ms" for step in steps):
         raise DesktopError("Screen snapshot has no verified foreground. Capture again.")
     def screen_focus():
         if focus_hwnd is not None:
             current=focus_screen(focus_hwnd)
         else:current=foreground_info()
-        if expected_pid is not None and current["foregroundPid"]!=expected_pid:
-            raise DesktopError("Foreground changed since the snapshot. Focus the intended app and capture again.")
-        screen_guard(expected_pid=expected_pid)
+        screen_guard(expected_pid=expected_pid, expected_hwnd=expected_hwnd)
     def focus():
         stop.check()
         if screen:
             screen_focus();return None
         if not related_window(hwnd,win32gui.GetForegroundWindow()):activate(hwnd,initial)
+        screen_guard(expected_pid=initial["pid"], expected_hwnd=hwnd)
         return check_snapshot(initial)
     def verify(point):
         stop.check()
         if screen:
-            screen_focus();screen_guard(point,expected_pid=expected_pid);return
+            screen_focus();screen_guard(point,expected_pid=expected_pid,expected_hwnd=expected_hwnd);return
         focus()
         if not covered_by_target(hwnd,point):
             bring_for_gesture(initial);stop.check()
-            if not covered_by_target(hwnd,point):raise occlusion_error(point)
+            if not covered_by_target(hwnd,point):raise occlusion_error(point, hwnd)
     def key(value):
         if screen and normalize_shortcut(value)=="alt+tab" and focus_hwnd is None:
             screen_guard(switch_only=True)
@@ -666,6 +727,8 @@ def perform(client,args,destination,paste_text=None):
                         points.append(point)
                     if not screen:stop.pause(.04)
                 elif action=="shortcut":key(step["key"])
+                elif action=="clipboard_image":
+                    focus();clipboard_image(step["path"])
                 elif action in {"keys","paste"}:
                     text=step["text"]
                     if not text or any(not char.isprintable() and char not in "\n\t" for char in text):raise DesktopError("Invalid text input.")

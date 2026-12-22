@@ -4,6 +4,12 @@ All notable changes to Agent Kit are documented here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-22
+
+- Allow guarded input in same-process and root-owned modal windows, with structured target diagnostics.
+- Add batch image clipboard support and Chrome tab shortcuts.
+- Reuse batch snapshots and retain the ten-tool broker.
+
 ## [0.5.1] - 2026-12-21
 
 Initial public-release candidate. Earlier versions were developed and validated locally.

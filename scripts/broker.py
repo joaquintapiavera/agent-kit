@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import win32gui
 
-from desktop import DesktopError, capture, perform, target, windows, foreground_info, focus_screen, related_window
+from desktop import DesktopError, capture, perform, target, windows, foreground_info, focus_screen, related_window, image_path
 from launch import APPS, launch, open_app
 from ui_tree import inspect_tree
 from native_input import normalize_shortcut, Stopped
@@ -31,6 +31,7 @@ BATCH_STEPS = {
     "keys": {"text": {"type": "string", "minLength":1,"maxLength":2000}},
     "shortcut": {"key": {"type": "string", "maxLength": 20}},
     "paste": {"text": {"type": "string", "minLength": 1, "maxLength": 32768}},
+    "clipboard_image": {"path": {"type": "string", "minLength": 1}},
     "wait_ms": {"ms": {"type": "integer", "minimum": 0, "maximum": 5000}},
 }
 
@@ -106,6 +107,8 @@ def validate_steps(steps,allow_empty=False):
             if not isinstance(key,str):raise DesktopError("Invalid shortcut.")
             try:normalize_shortcut(key)
             except ValueError as error:raise DesktopError(str(error)) from error
+        elif action == "clipboard_image":
+            image_path(step["path"])
         elif action == "paste":
             if not isinstance(step["text"], str) or not 0 < len(step["text"]) <= 32768 or "\x00" in step["text"]:
                 raise DesktopError("Invalid paste text.")
@@ -226,7 +229,7 @@ def serve():
         reply = {"jsonrpc": "2.0", "id": message["id"]}
         if method == "initialize":
             reply["result"] = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
-                               "serverInfo": {"name": "agent-kit-desktop", "version": "0.5.1"}}
+                               "serverInfo": {"name": "agent-kit-desktop", "version": "0.6.0"}}
         elif method == "ping":
             reply["result"] = {}
         elif method == "tools/list":
@@ -242,7 +245,7 @@ def serve():
                 if isinstance(error,ProgressStop):
                     VISUAL_SESSION.close();fields.update(error.evidence);fields["overlay"]={"removed":True}
                 if "ESC_STOP" in str(error):PROGRESS.reset()
-                reply["result"] = content({"error": str(error),**fields,**info}) | {"isError": True}
+                reply["result"] = content({"error": str(error),**fields,**info,**getattr(error,"evidence",{})}) | {"isError": True}
             except Exception:
                 reply["result"] = content({"error": "Desktop operation failed. Reobserve the foreground window."}) | {"isError": True}
         else:

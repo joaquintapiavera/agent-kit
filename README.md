@@ -1,6 +1,6 @@
 <h1><img src="assets/icon-toast.png" width="40" height="40" alt="Agent Kit logo"> Agent Kit</h1>
 
-![Release v0.5.1](https://img.shields.io/badge/release-v0.5.1-2563eb)
+![Release v0.6.0](https://img.shields.io/badge/release-v0.6.0-2563eb)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078d4)
 ![Python 3.13 / 3.14](https://img.shields.io/badge/Python-3.13%20%7C%203.14-3776ab)
 ![License MIT](https://img.shields.io/badge/license-MIT-green)
@@ -27,7 +27,7 @@ flowchart TD
 
 | Component | Implementation |
 | --- | --- |
-| Plugin manifest | `plugin.json`, native Antigravity plugin version 0.5.1 |
+| Plugin manifest | `plugin.json`, native Antigravity plugin version 0.6.0 |
 | Desktop MCP | `scripts/broker.py`, local stdio, 10 tools |
 | Lifecycle hooks | One named hook configuration with two events in `hooks.json` |
 | Runtime | uv-locked Python 3.13.6 and Windows MCP Python 3.14.11 |
@@ -38,10 +38,10 @@ flowchart TD
 
 | Metric | Validated baseline |
 | --- | ---: |
-| Gemma 3 rule and skill Markdown | 971 tokens |
+| Gemma 3 rule and skill Markdown | 984 tokens |
 | Desktop tool-name allowance | 47 tokens |
 | Figma tool-name allowance | 429 tokens |
-| **Base total** | **1,447 / 1,460 tokens** |
+| **Base total** | **1,460 / 1,460 tokens** |
 | Figma eager tools (`figmaEager`) | 0 |
 
 The baseline combines local Gemma 3 tokenizer counts for the Markdown with the recorded conservative name allowances. Actual conversation usage depends on the model, installed integrations, tool schemas and invoked skills. Figma remains a separately configured, lazy integration.
@@ -85,7 +85,7 @@ $agy = "$env:USERPROFILE\.gemini\bin\agy.exe"
 & $agy plugin list --json
 ```
 
-Expected components for v0.5.1 are `hooks: 1`, `skills: 4`, `rules: 1`, `mcpServers: 1` and an empty `findings` array. One named hook configuration contains both active lifecycle events.
+Expected components for v0.6.0 are `hooks: 1`, `skills: 4`, `rules: 1`, `mcpServers: 1` and an empty `findings` array. One named hook configuration contains both active lifecycle events.
 
 ### Workspace-only development
 
@@ -111,7 +111,7 @@ For source-mode desktop and Office scripts, use `uv run --locked python scripts/
 | `click` | Click a verified pixel using a fresh snapshot |
 | `drag` | Drag between verified pixels inside the target |
 | `paste` | Enter Unicode text without changing the clipboard |
-| `batch` | Execute a bounded input sequence or UIA actions and return an image |
+| `batch` | Execute a bounded input sequence, clipboard image or UIA actions and return an image |
 
 Use `windows` to identify the target, `capture(hwnd=0, focus_hwnd=...)` for interactive screen work, or `capture(hwnd=...)` for window snapshots. Images are JPEG at up to 1280 pixels wide. Use the returned `scale` and `pixelScale` for coordinate mapping.
 
@@ -221,6 +221,6 @@ For terminal sandbox access, use `BypassSandbox: true` only when the terminal to
 
 ## License and support
 
-[MIT](LICENSE) · [Changelog](CHANGELOG.md) · [Security policy](SECURITY.md)
+[MIT](LICENSE) Â· [Changelog](CHANGELOG.md) Â· [Security policy](SECURITY.md)
 
 Agent Kit is an independent plugin for Google Antigravity. Third-party packages retain their respective licenses.

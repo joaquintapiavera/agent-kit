@@ -103,7 +103,7 @@ SHORTCUTS={"enter","return","tab","shift+tab","esc","escape","backspace","delete
            "up","down","left","right","home","end","pageup","pagedown","ctrl+tab","ctrl+shift+tab",
            "ctrl+l","ctrl+t","ctrl+w","ctrl+a","ctrl+c","ctrl+v","ctrl+x","ctrl+z","ctrl+y","ctrl+s",
            "ctrl+f","ctrl+shift+a","ctrl+r","f5","alt+tab","shift+left","shift+right","ctrl+home","ctrl+end","add","subtract",
-           "multiply","divide","decimal"}
+           "multiply","divide","decimal","ctrl+shift+v"} | {f"ctrl+{n}" for n in range(1,10)}
 
 
 def normalize_shortcut(value):
