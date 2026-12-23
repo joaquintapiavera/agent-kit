@@ -113,9 +113,33 @@ def from_change(base, frame, first):
     return target
 
 
-def track(first, base, count, read, send, stop, error):
+def begin(first, base, read, send, stop, error):
+    """Optional unscored activation. Confirm the next field before tracking."""
+    for frame in (base,read()):
+        stop.check()
+        observed=detect(frame)
+        if not observed or observed["pixel"]!=first["pixel"] or not matches(first,observed):
+            raise error("Start target changed. Inspect the activity.", clicksSent=0)
+    stop.check()
+    send(first["pixel"])
+    deadline=time.monotonic()+1.25
+    while time.monotonic()<deadline:
+        stop.pause(.02)
+        stop.check()
+        frame=read()
+        target=detect(frame)
+        if target and target["pixel"]!=first["pixel"] and matches(first,target):
+            return target,frame
+    raise error("Start sent, no new target confirmed. Inspect progress.", clicksSent=1)
+
+
+def track(first, base, count, read, send, stop, error, *, start_click=False):
     """Require two consistent observations per click. Never retry an old position."""
     start = time.monotonic()
+    if start_click:
+        if count>=20:
+            raise error("Start and targets must fit in 20 clicks.", clicksSent=0)
+        first,base=begin(first,base,read,send,stop,error)
     previous = candidate = None
     frame = base
     samples = sent = recovered = 0
@@ -158,5 +182,5 @@ def track(first, base, count, read, send, stop, error):
                 candidate = pixel
         stop.pause(.012)
         frame = read()
-    return {"clicksSent": sent, "frames": samples, "recoveredFrames": recovered, "detectMs": round(1000*detect_time),
+    return {"clicksSent": sent+int(start_click), "startSent":start_click, "targetClicks":sent, "frames": samples, "recoveredFrames": recovered, "detectMs": round(1000*detect_time),
             "trackingMs": round(1000*(time.monotonic()-start))}

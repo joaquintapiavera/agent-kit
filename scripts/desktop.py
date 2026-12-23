@@ -9,6 +9,7 @@ from pathlib import Path
 import queue
 import threading
 import time
+from contextlib import ExitStack, contextmanager
 import unicodedata
 
 from PIL import Image, ImageGrab, ImageChops, ImageDraw
@@ -373,23 +374,54 @@ def screen_geometry(hwnd):
             user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)] if hwnd else None
 
 
+def grab_primary(region):
+    """Transfer only the requested physical pixels. Match Pillow SRCCOPY semantics."""
+    left,top,right,bottom=region
+    width,height=user32.GetSystemMetrics(0),user32.GetSystemMetrics(1)
+    if not (0<=left<right<=width and 0<=top<bottom<=height):
+        raise DesktopError("Screen dimensions changed. Capture again.")
+    w,h=right-left,bottom-top
+    if (w,h)==(width,height):
+        return ImageGrab.grab()
+    if w*h < width*height*.75 and user32.GetSystemMetrics(80)==1:
+        try:
+            with ExitStack() as cleanup:
+                handle=win32gui.GetDC(0)
+                cleanup.callback(win32gui.ReleaseDC,0,handle)
+                source=win32ui.CreateDCFromHandle(handle)
+                memory=source.CreateCompatibleDC()
+                cleanup.callback(memory.DeleteDC)
+                bitmap=win32ui.CreateBitmap()
+                bitmap.CreateCompatibleBitmap(source,w,h)
+                cleanup.callback(win32gui.DeleteObject,bitmap.GetHandle())
+                original=memory.SelectObject(bitmap)
+                cleanup.callback(memory.SelectObject,original)
+                memory.BitBlt((0,0),(w,h),source,(left,top),win32con.SRCCOPY)
+                return Image.frombytes("RGB",(w,h),bitmap.GetBitmapBits(True),"raw","BGRX",0,1)
+        except (win32gui.error,win32ui.error,OSError,ValueError):
+            pass
+    return ImageGrab.grab(bbox=tuple(region))
+
+
 def read_frame(hwnd, *, require_foreground=False, allow_foreground=True, native_region=None):
     if hwnd==0:
         region=native_region or [0,0,user32.GetSystemMetrics(0),user32.GetSystemMetrics(1)]
         for _ in range(2):
             before=foreground_info()
             geometry=screen_geometry(before["foregroundHwnd"])
-            image=ImageGrab.grab()
-            if native_region is None and region[2:]!=list(image.size):
+            image=grab_primary(region)
+            if image.size!=(region[2]-region[0],region[3]-region[1]):
                 raise DesktopError("Screen dimensions changed. Capture again.")
-            if native_region is not None and list(region)!=[0,0,*image.size]:
-                if not (0<=region[0]<region[2]<=image.width and 0<=region[1]<region[3]<=image.height):
-                    raise DesktopError("Screen dimensions changed. Capture again.")
-                image=image.crop(tuple(region))
             after=foreground_info()
             if (before["foregroundHwnd"]==after["foregroundHwnd"] and before["foregroundPid"]==after["foregroundPid"]
                     and geometry==screen_geometry(after["foregroundHwnd"])):
                 after["screenGeometry"]=geometry
+                if after["foregroundPid"] and after["foregroundHwnd"]:
+                    try:
+                        after["screenIdentity"]=[psutil.Process(after["foregroundPid"]).create_time(),
+                                                 win32gui.GetClassName(after["foregroundHwnd"])]
+                    except (psutil.Error,win32gui.error):
+                        continue
                 return {"hwnd":0,"target":"screen","region":region,"captureMethod":"screen",**after},image
         raise DesktopError("Foreground changed during screen capture. Reobserve before input.")
     _, before = identity(hwnd)
@@ -454,15 +486,14 @@ def grid_fields(state, grid):
 
 
 def publish_image(state,image,destination,*,points=(),grid=False):
-    clean=None
+    clean=image if state["hwnd"]==0 else None
     if state.get("zoom") and state["hwnd"]==0:
-        clean=image
         target=visual_targets.detect(image)
         if target:
             state["visualTarget"]=target
         else:
             state["visualTarget"]=None
-    else:
+    elif clean is None:
         visual_steps.CROPS.clear()
     if points or grid:
         image=image.copy()
@@ -726,8 +757,38 @@ def verify_expected_element(expected, element, parent, *, index, remaining, pixe
                        screenPoint=list(point))
 
 
+def verify_screen_identity(snapshot):
+    hwnd=snapshot["foregroundHwnd"]
+    _,info=identity(hwnd)
+    if (info["pid"]!=snapshot["foregroundPid"] or info["title"]!=snapshot["foregroundTitle"]
+            or [info["started"],info["class"]]!=snapshot.get("screenIdentity")
+            or screen_geometry(hwnd)!=snapshot.get("screenGeometry")
+            or info["class"]=="#32770" or not win32gui.IsWindowEnabled(hwnd)):
+        raise DesktopError("Target identity, title or geometry changed. Capture again.")
+
+
+def restore_visual_focus(snapshot, requested, stop):
+    """One explicit preflight only. Never reactivate a window between clicks."""
+    current=foreground_info()
+    hwnd=snapshot["foregroundHwnd"]
+    if current["foregroundHwnd"]==hwnd:
+        return False
+    if requested!=hwnd or (current["foregroundProcess"] or "").casefold() not in {
+            "antigravity.exe","antigravity ide.exe","codex.exe"}:
+        raise DesktopError("Focus changed. Recapture the intended window.", clicksSent=0)
+    verify_screen_identity(snapshot)
+    stop.check()
+    if win32gui.GetForegroundWindow()!=current["foregroundHwnd"]:
+        raise DesktopError("Foreground changed during recovery.", clicksSent=0)
+    user32.SetForegroundWindow(hwnd)
+    stop.pause(.045)
+    if win32gui.GetForegroundWindow()!=hwnd:
+        raise DesktopError("Focus recovery failed. Reobserve.", clicksSent=0)
+    verify_screen_identity(snapshot)
+    return True
+
+
 def perform(client,args,destination,paste_text=None,frame_callback=None):
-    from contextlib import contextmanager
     from native_input import EscapeStop,Stopped,click,drag,scroll,shortcut,type_text,normalize_shortcut
     from ui_tree import act_many, element_from_point
     from cu_overlay import Overlay,VISUAL_SESSION
@@ -737,12 +798,14 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
     focus_hwnd=getattr(args,"focus_hwnd",None)
     if focus_hwnd is not None and not screen:raise DesktopError("focus_hwnd requires a screen snapshot.")
     steps=args.steps if args.action=="batch" else [dict(action=args.action,**({"pixel":args.pixel,"expect":getattr(args,"expect",None)} if args.action=="click" else {"start":args.start,"end":args.end} if args.action=="drag" else {"text":paste_text if paste_text is not None else args.text_file.read_text(encoding="utf-8-sig")}))]
+    before_started=time.perf_counter()
     practice=steps[0]["action"]=="repeat_targets"
     visual=any(step["action"] in visual_steps.ACTIONS for step in steps)
+    waiting=steps[-1]["action"]=="wait_until"
     repeat=practice or visual
-    reference=visual_steps.CROPS.get(args.snapshot.stem) if visual else None
+    reference=visual_steps.CROPS.get(args.snapshot.stem) if repeat else None
     if visual:
-        if not screen or not initial.get("zoom") or reference is None:
+        if not screen or (not waiting and not initial.get("zoom")) or reference is None:
             raise DesktopError("Capture a fresh screen region for local visual actions.")
         for step in steps:
             if step["action"] not in visual_steps.ACTIONS:continue
@@ -751,7 +814,7 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
                     raise DesktopError("Visual rectangle outside crop. No input sent.")
     tracking={}
     if repeat:
-        if practice and (not screen or not initial.get("zoom") or not initial.get("visualTarget")):
+        if practice and (not screen or not initial.get("zoom") or not initial.get("visualTarget") or reference is None):
             raise DesktopError("No visualTarget. Inspect the playfield and capture its full bounds before retrying.")
         if focus_hwnd is not None and focus_hwnd!=initial["foregroundHwnd"]:
             raise DesktopError("Visual target window mismatch.")
@@ -768,19 +831,20 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
     expected_hwnd=initial.get("foregroundHwnd") if screen else hwnd
     if screen and expected_pid is None and any(step["action"]!="wait_ms" for step in steps):
         raise DesktopError("Screen snapshot has no verified foreground. Capture again.")
-    def check_visual_window():
+    def check_visual_window(allow_title_change=False):
         stop.check()
         info=foreground_info()
-        if (any(info[k]!=initial[k] for k in ("foregroundHwnd","foregroundPid","foregroundTitle"))
+        if (any(info[k]!=initial[k] for k in ("foregroundHwnd","foregroundPid"))
+                or (not allow_title_change and info["foregroundTitle"]!=initial["foregroundTitle"])
                 or screen_geometry(expected_hwnd)!=initial.get("screenGeometry")):
             raise DesktopError("Visual window changed.", clicksSent=visual_clicks)
-        if identity(expected_hwnd)[1]["class"]=="#32770":
+        details=identity(expected_hwnd)[1]
+        if ([details["started"],details["class"]]!=initial.get("screenIdentity")
+                or details["class"]=="#32770" or not win32gui.IsWindowEnabled(expected_hwnd)):
             raise DesktopError("Visual actions are unavailable in dialogs.", clicksSent=visual_clicks)
 
     def screen_focus():
         if repeat:check_visual_window()
-        elif focus_hwnd is not None:
-            focus_screen(focus_hwnd)
         screen_guard(expected_pid=expected_pid, expected_hwnd=expected_hwnd)
     def focus():
         stop.check()
@@ -813,11 +877,22 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
     scope=silent_scope() if background else VISUAL_SESSION.action(hwnd,end=getattr(args,"end_session",False))
     try:
         with scope as (stop,overlay):
+            if screen and not repeat and focus_hwnd is not None:
+                if focus_hwnd!=expected_hwnd and not related_window(expected_hwnd,focus_hwnd):
+                    raise DesktopError("focus_hwnd must belong to the inspected window.")
+                focus_screen(focus_hwnd)
+            recovered=repeat and restore_visual_focus(initial,focus_hwnd,stop)
             if screen and (focus_hwnd is not None or any(step["action"]!="wait_ms" for step in steps)):
                 screen_focus()
             # Compare the actual clean UI immediately before and after the batch.
             baseline,baseline_image=capture_frame(hwnd,native_region=initial["region"] if screen else None,
                              zoom=screen and initial.get("zoom",False),allow_foreground=not background)
+            if recovered:
+                if reference is None or baseline_image.size!=reference.size or visual_steps.changed(reference,baseline_image):
+                    raise DesktopError("Refocused view changed. Reobserve before input.",clicksSent=0)
+                tracking["focusRecovered"]=True
+            actions_started=time.perf_counter()
+            observed=None
             index=0
             while index<len(steps):
                 step=steps[index];index+=1
@@ -826,9 +901,15 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
                 action=step["action"]
                 if action=="repeat_targets" or action in visual_steps.ACTIONS:
                     def read_target():
-                        check_visual_window()
-                        _,frame=read_frame(0,native_region=initial["region"])
-                        check_visual_window()
+                        nonlocal observed
+                        check_visual_window(waiting)
+                        state,frame=read_frame(0,native_region=initial["region"])
+                        if state["foregroundHwnd"]!=expected_hwnd or state["foregroundPid"]!=expected_pid:
+                            raise DesktopError("Foreground changed during observation.")
+                        if waiting:
+                            observed=prepare_image(state,frame,zoom=initial.get("zoom",False))
+                            frame=observed[1]
+                        check_visual_window(waiting)
                         return frame
 
                     def verify_target(point):
@@ -854,12 +935,13 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
                         visual_clicks+=1
                         points.append(point)
 
-                    check_visual_window()
+                    check_visual_window(waiting)
                     if practice:
-                        tracking=visual_targets.track(initial["visualTarget"],baseline_image,
-                            step["count"],read_target,send_target,stop,DesktopError)
+                        tracking.update(visual_targets.track(initial["visualTarget"],baseline_image,
+                            step["count"],read_target,send_target,stop,DesktopError,start_click=step.get("start",False)))
                     else:
-                        tracking.update(visual_steps.run(step,reference,baseline_image,read_target,
+                        source=baseline_image if waiting and index>1 else reference
+                        tracking.update(visual_steps.run(step,source,baseline_image,read_target,
                                                         send_target,stop,DesktopError))
                 elif action in {"invoke","set_value"}:
                     group=[step]
@@ -901,16 +983,22 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
                 if not screen and action in {"click","drag","shortcut","invoke","set_value"} and (
                         not win32gui.IsWindow(hwnd) or (not background and closed_window(hwnd,stop))):
                     closed=True;break
+            actions_done=time.perf_counter()
             if not closed:
                 if has_uia and background:
                     try:restored=restore_foreground(prior,hwnd,prior_pid)
                     except Exception:restored=False
-                if screen and focus_hwnd is not None:screen_focus()
+                if repeat:check_visual_window(waiting)
+                elif screen and focus_hwnd is not None:screen_focus()
                 try:
-                    after,after_image=capture_frame(hwnd,require_foreground=not background and not screen,
+                    if waiting and observed is not None:
+                        after,after_image=observed
+                    else:
+                        after,after_image=capture_frame(hwnd,require_foreground=not background and not screen,
                                   allow_foreground=not background,native_region=initial["region"] if screen else None,
                                   zoom=screen and initial.get("zoom",False),stabilize=stop,
                                   fast=repeat or steps[-1]["action"] in {"click","wait_ms","scroll","repeat_targets"})
+                    if repeat:check_visual_window(waiting)
                     if screen and focus_hwnd is not None and not related_window(focus_hwnd,after["foregroundHwnd"]):
                         raise DesktopError("The focused app changed before the final capture.")
                 except DesktopError:
@@ -937,6 +1025,10 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
         frame_callback(after_image)
     publish_image(after,after_image,destination,points=marked,grid=grid)
     result={"action":args.action,"after":str(destination),"originBefore":initial["origin"],"originAfter":after["origin"],"scaleBefore":initial["scale"],"scaleAfter":after["scale"],"captureMethodAfter":after["captureMethod"],"uia":uia_results,"overlay":overlay.result,**{key:after[key] for key in ("hwnd","target","region","origin","scale","pixelScale","size","image","inlineFriendly")}}
+    if args.action=="batch":
+        result["phaseMs"]={"before":round(1000*(actions_started-before_started)),
+                           "actions":round(1000*(actions_done-actions_started)),
+                           "after":round(1000*(time.perf_counter()-actions_done))}
     result.update(difference)
     if tracking:result.update(tracking)
     if "visualTarget" in after:result["visualTarget"]=after["visualTarget"]

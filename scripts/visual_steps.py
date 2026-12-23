@@ -6,7 +6,7 @@ from PIL import ImageChops
 
 
 class CropCache:
-    """Hold at most one unannotated reference, never a new file on disk."""
+    """Hold one unannotated screen or crop in memory for bounded comparisons."""
     def __init__(self):
         self.lock = threading.Lock()
         self.key = self.frame = self.timer = None
@@ -78,7 +78,7 @@ def run(step, reference, current, read, send, stop, error):
     deadline = started + 12
     sent = 0
     if reference is None or reference.size != current.size:
-        raise error("Use the latest cropped screen snapshot, up to four megapixels.")
+        raise error("Use the latest screen snapshot, up to four megapixels.")
     for key in ("sample","watch","progress"):
         if key in step:
             l,t,r,b = step[key]
@@ -90,13 +90,20 @@ def run(step, reference, current, read, send, stop, error):
         if time.monotonic() >= deadline:
             raise error("Visual action deadline reached.", clicksSent=sent)
 
-    def wait(box, before, timeout, stable_only=False):
+    def wait(box, before, timeout, stable_only=False, terminal=None):
         end = min(deadline, time.monotonic()+timeout)
-        previous = None
+        previous = terminal_previous = None
         while time.monotonic() < end:
             stop.pause(.035)
             check()
             frame = read()
+            if terminal is not None:
+                watch,original=terminal
+                indicator=frame.crop(watch)
+                if (terminal_previous is not None and changed(original,indicator)
+                        and not changed(terminal_previous,indicator) and time.monotonic()<=end):
+                    return frame
+                terminal_previous=indicator
             patch = frame.crop(box)
             if (previous is not None and not changed(previous, patch)
                     and (stable_only or changed(before,patch)) and time.monotonic() <= end):
@@ -105,7 +112,7 @@ def run(step, reference, current, read, send, stop, error):
         raise error("Visual condition timed out. Reobserve before continuing.", clicksSent=sent)
 
     if action == "wait_until":
-        box = step["watch"]
+        box = step.get("watch",(0,0,*reference.size))
         wait(box, reference.crop(box), step["timeout_ms"]/1000, step["condition"]=="stable")
         return {"conditionMet": True, "waitMs": round(1000*(time.monotonic()-started))}
 
@@ -147,7 +154,7 @@ def run(step, reference, current, read, send, stop, error):
             check()
             send(centers[0])
             sent += 1
-            current = wait(progress,frame.crop(progress),1.5)
+            current = wait(progress,frame.crop(progress),1.5,terminal=(watch,original))
             if changed(original,current.crop(watch)) and changed(original,read().crop(watch)):
                 break
         else:

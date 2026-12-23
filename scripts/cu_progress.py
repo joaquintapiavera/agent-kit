@@ -15,7 +15,7 @@ class ProgressStop(RuntimeError):
 
 
 class CUProgress:
-    def __init__(self,seconds=35):
+    def __init__(self,seconds=120):
         self.seconds=seconds
         try:self.limit=max(1,int(os.environ.get("AGENT_KIT_CU_MAX_BATCHES","25")))
         except ValueError:self.limit=25
@@ -68,7 +68,7 @@ class CUProgress:
             cut=max(1,min(image.height,round((bottom-region[1])/evidence["pixelScale"][1])))
             image=image.crop((0,0,image.width,cut))
         gray=image.convert("L").resize((32,18),Image.Resampling.BOX)
-        return hashlib.sha256(bytes(value//16 for value in gray.getdata())).digest()
+        return hashlib.sha256(bytes(value//16 for value in gray.get_flattened_data())).digest()
 
     def observe(self,evidence,image):
         signature=(evidence.get("foregroundPid",evidence.get("hwnd")),tuple(evidence.get("region",())))

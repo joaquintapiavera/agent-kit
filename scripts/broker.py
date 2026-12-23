@@ -26,15 +26,18 @@ POINT = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems
 EXPECT = {"type":"string", "minLength":1, "maxLength":160}
 SNAPSHOT = {"type": "string", "pattern": "^[a-f0-9]{32}$"}
 BOX = {"type":"array","items":{"type":"integer","minimum":0},"minItems":4,"maxItems":4,
-       "description":"Crop image pixels [left,top,right,bottom], exclusive right and bottom."}
+       "description":"Snapshot pixels [left,top,right,bottom], exclusive right and bottom."}
 COUNT = {"type":"integer","minimum":1,"maximum":20}
+MAX_STEPS = 20
+STEP_OPTIONAL = {"click": ("button","clicks","expect"), "wait_until": ("watch",),
+                 "repeat_targets": ("start",)}
 BATCH_STEPS = {
     "find_visual":{"sample":BOX},
     "repeat_visual":{"sample":BOX,"count":COUNT},
     "click_until":{"sample":BOX,"count":COUNT,"watch":BOX,"progress":BOX,"expect":EXPECT},
     "wait_until":{"watch":BOX,"condition":{"enum":["changed","stable"]},
                   "timeout_ms":{"type":"integer","minimum":150,"maximum":5000}},
-    "repeat_targets": {"count":{"type":"integer","minimum":1,"maximum":20,
+    "repeat_targets": {"start":{"type":"boolean","description":"Only if an unscored start circle is visible. Sends one extra click, max 20 total."},"count":{"type":"integer","minimum":1,"maximum":20,
         "description":"Practice only: one moving bright circle in a screen crop. Sole step. Stop on ambiguity."}},
     "click": {"pixel": POINT, "button": {"enum": ["left", "right"]}, "clicks": {"type":"integer","enum":[1,2]}, "expect": EXPECT},
     "scroll": {"pixel": POINT, "direction": {"enum":["up","down"]}, "amount":{"type":"integer","minimum":1,"maximum":10}},
@@ -69,10 +72,10 @@ TOOLS = {
              {"snapshot": SNAPSHOT, "start": POINT, "end": POINT}),
     "paste": ("Type Unicode text without changing the clipboard.",
               {"snapshot": SNAPSHOT, "text": {"type": "string", "minLength": 1, "maxLength": 32768}}),
-    "batch": ("Latest crop: find_visual locates exact sample copies. repeat_visual toggles exactly count identical controls, each must change. click_until needs UIA expect and progress per click until watch changes. Use these alone for reversible tasks. wait_until may follow gestures. Only use repeat_targets if visualTarget is present. Physical Escape cancels. A cropped screen snapshot keeps its region in the returned image; coordinates are relative to that image.",
-              {"snapshot": SNAPSHOT,"end_session":{"type":"boolean"},"focus_hwnd":{"type":"integer","minimum":1},
-               "annotate":{"type":"boolean"}, "grid":{"type":"boolean","description":"Defaults off for compact crops or repeat_targets, on otherwise."}, "steps": {"type": "array", "minItems": 0, "maxItems": 20,
-                "items": {"oneOf": [schema({"action": {"const": action}, **fields}, ("button","clicks","expect") if action=="click" else ())
+    "batch": ("Max 20 steps including waits. Reuse returned id. Stable UI: group gestures. Loading: finish with wait_until changed or stable, optionally watch a box. Latest crop: find_visual for exact matches, repeat_visual for identical reversible toggles, click_until for named controls with progress. Practice: only repeat_targets with visualTarget, count scored targets. Esc cancels. Verify before ending.",
+              {"snapshot": SNAPSHOT,"image_mode":{"enum":["always","changes"],"description":"changes reuses a byte-identical prior JPEG."},"end_session":{"type":"boolean"},"focus_hwnd":{"type":"integer","minimum":1},
+               "annotate":{"type":"boolean"}, "grid":{"type":"boolean","description":"Defaults off for compact crops or repeat_targets, on otherwise."}, "steps": {"type": "array", "minItems": 0, "maxItems": MAX_STEPS,
+                "items": {"oneOf": [schema({"action": {"const": action}, **fields}, STEP_OPTIONAL.get(action,()))
                                     for action, fields in BATCH_STEPS.items()]}}}),
 }
 
@@ -80,7 +83,7 @@ TOOLS = {
 for tool in ("capture","batch"):
     TOOLS[tool][1]["compact"]={"type":"boolean","default":False,"description":"Use true for concise visual replies."}
 
-OPTIONAL={"foreground":("hwnd",),"capture":("compact","hwnd","target","focus_hwnd","region","region_space","grid"),"click":("expect",),"batch":("compact","end_session","focus_hwnd","annotate","grid")}
+OPTIONAL={"foreground":("hwnd",),"capture":("compact","hwnd","target","focus_hwnd","region","region_space","grid"),"click":("expect",),"batch":("compact","image_mode","end_session","focus_hwnd","annotate","grid")}
 
 
 def describe():
@@ -89,14 +92,17 @@ def describe():
 
 
 def validate_steps(steps,allow_empty=False):
-    if not isinstance(steps, list) or not (0 if allow_empty else 1) <= len(steps) <= 20:
+    if isinstance(steps,list) and len(steps)>MAX_STEPS:
+        raise DesktopError("Split at a verified boundary, including waits in the 20-step limit. Continue with the returned id.",
+                           maxSteps=MAX_STEPS, requestedSteps=len(steps),stepsExecuted=0)
+    if not isinstance(steps, list) or (not allow_empty and not steps):
         raise DesktopError("A batch needs one to twenty steps.")
     for index, step in enumerate(steps):
         action = step.get("action") if isinstance(step, dict) else None
         if not isinstance(action, str) or action not in BATCH_STEPS:
             raise DesktopError("Unknown batch step or unexpected parameters.")
         fields = {"action", *BATCH_STEPS[action]}
-        required = fields - {"button", "clicks", "expect"} if action == "click" else fields
+        required = fields - set(STEP_OPTIONAL.get(action,()))
         if not required <= set(step) <= fields:
             raise DesktopError("Unknown batch step or unexpected parameters.")
         if action in ACTIONS:
@@ -125,8 +131,10 @@ def validate_steps(steps,allow_empty=False):
                     or type(step["timeout_ms"]) is not int or not 150<=step["timeout_ms"]<=5000):
                 raise DesktopError("Use changed or stable with 150–5000 ms.")
         elif action=="repeat_targets":
-            if len(steps)!=1 or type(step["count"]) is not int or not 1<=step["count"]<=20:
-                raise DesktopError("Use repeat_targets alone with a count from 1 to 20.")
+            if type(step.get("start",False)) is not bool:
+                raise DesktopError("start must be a boolean.")
+            if len(steps)!=1 or type(step["count"]) is not int or not 1<=step["count"]<=20-int(step.get("start",False)):
+                raise DesktopError("Use repeat_targets alone, with at most 20 clicks including start.")
         elif action in {"click","scroll"}:
             points = step["pixel"]
             if not isinstance(points, list) or len(points) != 2 or any(type(p) is not int for p in points):
@@ -190,6 +198,7 @@ def validate(name, arguments):
             validate_steps(value,arguments.get("end_session") is True)
         if key=="end_session" and type(value) is not bool:raise DesktopError("Invalid end_session.")
         if key=="expect":validate_expect(value)
+        if key=="image_mode" and value not in ("always","changes"):raise DesktopError("Invalid image_mode.")
         if key=="compact" and type(value) is not bool:raise DesktopError("Invalid compact.")
         if key=="grid" and type(value) is not bool:raise DesktopError("Invalid grid.")
         if key=="annotate" and type(value) is not bool:raise DesktopError("Invalid annotate.")
@@ -211,6 +220,20 @@ def content(value, screenshot=None):
         result["content"].append({"type": "image", "mimeType": "image/jpeg",
                                   "data": base64.b64encode(screenshot.read_bytes()).decode("ascii")})
     return result
+
+
+def response_image(evidence, arguments, image):
+    if evidence.get("closed"):
+        return None
+    if arguments.get("image_mode")=="changes":
+        previous=image.with_name(arguments["snapshot"]+".jpg")
+        try:
+            if previous.stat().st_size==image.stat().st_size and previous.read_bytes()==image.read_bytes():
+                evidence["sameImageAs"]=arguments["snapshot"]
+                return None
+        except OSError:
+            pass  # An expired/missing comparison image must never suppress the current one.
+    return image
 
 
 def call(name, arguments, state):
@@ -270,15 +293,31 @@ def call(name, arguments, state):
             VISUAL_SESSION.fresh()
             evidence=capture(None,hwnd,destination,grid=grid)
         evidence.update(grid_fields(evidence,grid))
+        if evidence.get("visualTarget") and arguments.get("compact"):
+            evidence["hint"]="Practice only: count remaining hits; set start=true only for an unscored start circle."
     else:
         parameters = Namespace(action=name, snapshot=state / f"{arguments['snapshot']}.json",
             **{k: v for k, v in arguments.items() if k not in {"snapshot", "text"}})
         frames=[]
-        evidence = perform(None, parameters, destination, paste_text=arguments.get("text"),frame_callback=frames.append)
+        try:
+            evidence = perform(None, parameters, destination, paste_text=arguments.get("text"),frame_callback=frames.append)
+        except Exception:
+            CROPS.clear(arguments["snapshot"])
+            if arguments.get("end_session"):
+                VISUAL_SESSION.close()
+                POINT_WORKER.close()
+                CROPS.clear()
+            raise
         if evidence.get("hwnd")==0:PROGRESS.foreground(evidence)
-        if not evidence.get("closed") and not arguments.get("end_session"):
+        if not evidence.get("closed") and not arguments.get("end_session") and "matches" not in evidence:
             PROGRESS.observe(evidence,frames[0])
-        if name=="batch":evidence.update(PROGRESS.fields())
+        if name=="batch":
+            evidence.update(PROGRESS.fields())
+            if arguments.get("end_session"):
+                evidence["ended"]=True
+            elif (evidence.get("hwnd")==0 and sum(step.get("ms",0) for step in arguments["steps"])>=500):
+                evidence["hint"]="For loading, finish the next batch with wait_until changed on a relevant area."
+
         if arguments.get("end_session"):
             PROGRESS.reset()
             POINT_WORKER.close()
@@ -286,6 +325,8 @@ def call(name, arguments, state):
         CROPS.clear()
     PROGRESS.finish()
     image=destination.with_name(evidence["displayImage"]) if evidence.get("displayImage") else destination.with_suffix(".jpg")
+    image=response_image(evidence,arguments,image)
+    evidence.pop("screenIdentity",None)
     evidence.pop("screenGeometry",None)  # private snapshot guard
     if arguments.get("compact"):
         for key in ("foregroundTitle","title","after","image","displayImage","originAfter","scaleAfter","captured"):
@@ -297,7 +338,7 @@ def call(name, arguments, state):
             evidence.pop("uia",None)
     if name in ("capture","batch"):
         evidence["brokerMs"]=round((time.perf_counter()-started)*1000)
-    return content({"id":identifier,**evidence},None if evidence.get("closed") else image)
+    return content({"id":identifier,**evidence},image)
 
 
 def prune_snapshots(state):
@@ -331,7 +372,7 @@ def serve():
         reply = {"jsonrpc": "2.0", "id": message["id"]}
         if method == "initialize":
             reply["result"] = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
-                               "serverInfo": {"name": "agent-kit-desktop", "version": "0.11.0"}}
+                               "serverInfo": {"name": "agent-kit-desktop", "version": "0.12.0"}}
         elif method == "ping":
             reply["result"] = {}
         elif method == "tools/list":

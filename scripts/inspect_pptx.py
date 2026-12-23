@@ -134,12 +134,48 @@ def inspect(path):
                 "embeddedFonts": fonts, "themeColors": themes, "styleNullMeans":"inherited or unspecified", "slides": slides}
 
 
+def summary(deck):
+    """Return structural evidence without slide text, names, or links."""
+    size=deck["slideSize"]
+    pages=[]
+    for slide in deck["slides"]:
+        row={"slide":slide["number"], "objects":0, "textObjects":0, "pictures":0,
+             "connectors":0, "groups":0, "outsideSlide":0, "wordCount":0}
+        def walk(items, nested=False):
+            for item in items:
+                kind=item["kind"]
+                if not nested and size and item.get("xy") and item.get("wh"):
+                    x,y=item["xy"]
+                    w,h=item["wh"]
+                    if x<0 or y<0 or x+w>size[0] or y+h>size[1]:
+                        row["outsideSlide"]+=1
+                if kind=="grpSp":
+                    row["groups"]+=1
+                    walk(item["children"],True)
+                else:
+                    row["objects"]+=1
+                    row["pictures"]+=int(kind=="pic")
+                    row["connectors"]+=int(kind=="cxnSp")
+                    words=item.get("text","").split()
+                    row["textObjects"]+=int(bool(words))
+                    row["wordCount"]+=len(words)
+        walk(slide["shapes"])
+        row["pictureOnly"]=row["objects"]>0 and row["objects"]==row["pictures"]
+        pages.append(row)
+    return {"slideCount":len(pages),"slides":pages}
+
+
 def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input")
+    parser.add_argument("--summary",action="store_true",help="Report counts only, without document text.")
+    parser.add_argument("--expect-slides",type=int,help="Fail if the observed slide count differs.")
     args = parser.parse_args(arguments)
     try:
-        print(json.dumps(inspect(args.input), ensure_ascii=True, separators=(",", ":")))
+        deck=inspect(args.input)
+        if args.expect_slides is not None and len(deck["slides"])!=args.expect_slides:
+            raise ValueError(f"Expected {args.expect_slides} slides, found {len(deck['slides'])}.")
+        print(json.dumps(summary(deck) if args.summary else deck, ensure_ascii=True, separators=(",", ":")))
     except (OSError, ValueError, KeyError, BadZipFile, ET.ParseError) as error:
         parser.exit(1, f"PowerPoint inspection failed: {error}\n")
 

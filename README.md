@@ -1,6 +1,6 @@
 <h1><img src="assets/icon-toast.png" width="40" height="40" alt="Agent Kit logo"> Agent Kit</h1>
 
-![Release v0.11.0](https://img.shields.io/badge/release-v0.11.0-2563eb)
+![Release v0.12.0](https://img.shields.io/badge/release-v0.12.0-2563eb)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078d4)
 ![Python 3.13 / 3.14](https://img.shields.io/badge/Python-3.13%20%7C%203.14-3776ab)
 ![License MIT](https://img.shields.io/badge/license-MIT-green)
@@ -27,7 +27,7 @@ flowchart TD
 
 | Component | Implementation |
 | --- | --- |
-| Plugin manifest | `plugin.json`, native Antigravity plugin version 0.11.0 |
+| Plugin manifest | `plugin.json`, native Antigravity plugin version 0.12.0 |
 | Desktop MCP | `scripts/broker.py`, local stdio, 10 tools |
 | Lifecycle hooks | One named hook configuration with two events in `hooks.json` |
 | Runtime | uv-locked Python 3.13.6 and Windows MCP Python 3.14.11 |
@@ -38,10 +38,10 @@ flowchart TD
 
 | Metric | Validated baseline |
 | --- | ---: |
-| Gemma 3 rule and skill Markdown | 949 tokens |
+| Gemma 3 rule and skill Markdown | 916 tokens |
 | Desktop tool-name allowance | 47 tokens |
 | Figma tool-name allowance | 429 tokens |
-| **Base total** | **1,425 / 1,460 tokens** |
+| **Base total** | **1,392 / 1,460 tokens** |
 | Figma eager tools (`figmaEager`) | 0 |
 
 The baseline combines local Gemma 3 tokenizer counts for the Markdown with the recorded conservative name allowances. Actual conversation usage depends on the model, installed integrations, tool schemas and invoked skills. Figma remains a separately configured, lazy integration.
@@ -85,7 +85,7 @@ $agy = "$env:USERPROFILE\.gemini\bin\agy.exe"
 & $agy plugin list --json
 ```
 
-Expected components for v0.11.0 are `hooks: 1`, `skills: 4`, `rules: 1`, `mcpServers: 1` and an empty `findings` array. One named hook configuration contains both active lifecycle events.
+Expected components for v0.12.0 are `hooks: 1`, `skills: 4`, `rules: 1`, `mcpServers: 1` and an empty `findings` array. One named hook configuration contains both active lifecycle events.
 
 ### Workspace-only development
 
@@ -115,20 +115,28 @@ For source-mode desktop and Office scripts, use `uv run --locked python scripts/
 
 Use `windows` to identify the target, `capture(hwnd=0, focus_hwnd=...)` for interactive screen work, or `capture(hwnd=...)` for window snapshots. Images are JPEG at up to 1280 pixels wide. Use the returned `scale` and `pixelScale` for coordinate mapping.
 
+### Choosing a workflow
+
+Use a connected integration for structured edits when the user has not specified a medium. For desktop work, prefer named UIA actions where available. Group stable gestures into batches of up to 20 steps, including waits. An oversized request reports the requested count and executes zero steps. Split at a point where the result can be checked and pass the new snapshot ID to the next batch.
+
+For a changing view, finish with `wait_until` on a meaningful indicator. A standalone wait compares against the last screen snapshot. After gestures it compares against the clean pre-batch frame. `stable` checks for quiet pixels only. `changed` also requires an observed difference. An unrelated change may satisfy a full-frame watch, so verify the outcome. Explicit `wait_ms` retains its duration for deliberate pauses.
+
+Set `image_mode` to `changes` on batch to omit a byte-identical JPEG. `sameImageAs` refers to the previous snapshot, while the new `id` is the input reference. The default always returns the image for an open target. `phaseMs` separates setup and baseline capture, action execution including waits, and final evidence preparation. `brokerMs` includes these phases and excludes host planning and reply serialization.
+
 ### Local visual actions
 
-Use a fresh screen crop of up to 4,194,304 pixels and its latest snapshot ID. The broker retains a single clean crop in memory for up to 120 seconds. A new visual observation replaces it. Coordinates are relative to the returned crop. Rectangles use [left, top, right, bottom] with exclusive right and bottom edges.
+Use the latest screen snapshot for conditional waits. Search and repeated visual actions require a crop. The broker retains a single clean screen or crop up to 4,194,304 pixels in memory for up to 120 seconds. A new visual observation replaces it. Coordinates are relative to the returned crop. Rectangles use [left, top, right, bottom] with exclusive right and bottom edges.
 
 | Batch action | Behavior |
 |---|---|
 | `find_visual` | Return centers of exact RGB copies of a distinctive `sample` rectangle (8–160 px per side). No input. |
 | `repeat_visual` | Set `sample` around one reversible toggle and `count` to the exact number of matches (1–20). Check all remaining positions before and after each click. Stop if the clicked sample stays unchanged. |
-| `wait_until` | Watch `watch` for two stable observations, optionally requiring a change from the reference. Set `condition` to `stable` or `changed` and `timeout_ms` to 150–5000. May follow gestures as the last step. |
+| `wait_until` | Observe the optional `watch` rectangle or the full snapshot for two stable observations, optionally requiring a change from the reference. Set `condition` to `stable` or `changed` and `timeout_ms` to 150–5000. May follow gestures as the last step. |
 | `click_until` | For a single stable control, require a matching UIA `expect`, unique `sample`, and a visible change in `progress` per click. Stop when `watch` changes or fail at `count` (1–20). Keep both indicators outside the sample. |
 
 Each search or repeat action runs alone. Use only for reversible tasks. Do not automate approvals, payments, submissions or verification challenges. Exact matching is sensitive to scale, hover and animation. On uncertainty, inspect the current state before resuming. An observed pixel change does not prove business success.
 
-For aim practice, the desktop skill selects a single local tracking batch automatically. Capture only the playfield with `compact: true` and a screen `region`. If `visualTarget` appears and the task is to hit moving practice circles, pass the capture ID to `batch` with `steps: [{"action":"repeat_targets","count":10}]`. Check the score separately. The returned `clicksSent` counts inputs, not hits.
+For aim practice the skill recommends a single local tracking batch. Capture only the playfield with `compact: true` and a screen `region`. If `visualTarget` appears and the task is to hit moving practice circles, pass the capture ID to `batch` with `steps: [{"action":"repeat_targets","count":10}]`. Only when the page clearly identifies an unscored start circle, set `start: true` on this step. It requires a distinct subsequent target before continuing. The start consumes one of the 20 allowed clicks. Verify the score separately. `startSent`, `targetClicks` and `clicksSent` describe inputs, not scored hits.
 
 Tracking requires one isolated bright colored circle on a mostly uniform background, a fresh crop, two consistent frames per click and unchanged foreground, title, geometry and DPI. It stops on unexpected changes, Esc, a missing next target for 1.25 seconds or a 12-second tracking deadline. Each batch accepts 1–20 clicks. Never use this for controls, approvals, sensitive actions or verification challenges. A failed batch may have sent some clicks. Inspect the current state before continuing.
 
@@ -140,7 +148,9 @@ The desktop skill prefers `compact: true` for capture and batch. This omits loca
 
 Broker snapshots expire for input after 120 seconds. On tool calls at most once every ten minutes, the broker removes snapshot JSON, JPEG and PNG files with 32-character lowercase hex IDs older than one hour. The point worker exits after 35 seconds of inactivity.
 
-Physical input requires a verified foreground target and a fresh snapshot. A failed foreground restoration stops input. UIA actions can operate without physical input when supported. Press **Esc** physically to stop a desktop session. The visual progress indicator has a 35-second idle lease. End a session explicitly with `batch(end_session=true, steps=[])`.
+For visual workflows, an explicit `focus_hwnd` matching the original target allows one preflight recovery from a known agent window. Recovery requires the same process, creation time, window class, title, geometry, DPI and matching view. Failure stops input. Focus is never reclaimed between visual clicks. On single-monitor systems, small regions use a direct pixel copy with a Pillow fallback.
+
+Physical input requires a verified foreground target and a fresh snapshot. A failed foreground restoration stops input. UIA actions can operate without physical input when supported. Press **Esc** physically to stop a desktop session. The visual progress indicator has a 35-second idle lease. The progress counter uses a separate 120-second inactivity window. End only after verifying the outcome with `batch(snapshot=id, end_session=true, steps=[])`.
 
 Allowed app aliases can be reduced through `allowed-apps.json`. App resolution uses installed application registrations, Start menu shortcuts and PATH. Shell and script interpreters are excluded from app launching.
 
@@ -159,9 +169,12 @@ Examples from an installed kit directory:
 
 ```powershell
 python scripts/run.py office inspect-pptx .\deck.pptx
+python scripts/run.py office inspect-pptx .\deck.pptx --summary --expect-slides 6
 python scripts/run.py office word .\report.docx .\report.pdf --contact-sheet
 python scripts/run.py ship audit --root .
 ```
+
+The optional PowerPoint summary counts objects, groups, pictures, text, connectors and top-level bounding boxes outside slide bounds. It omits slide text and names. Counts are structural hints. Review the rendered result, check representative objects in the destination editor, and verify figures against primary sources. A matching slide count alone cannot establish editability or factual accuracy.
 
 The integrated browser is preferred for public and local browser tasks. Signed-in Chrome sessions use desktop interaction when required. CDP is an explicit, separately approved option. Shipping operations that mutate an external system require user approval.
 

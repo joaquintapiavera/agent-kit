@@ -4,6 +4,12 @@ All notable changes to Agent Kit are documented here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.12.0]
+
+- Support full-screen conditional waits, optional unchanged-image reuse, phase timings and explicit focus recovery.
+- Bound start and repeat clicks together, report oversized batches before input and keep progress across planning gaps.
+- Capture small regions directly on single-monitor desktops and report text-free PowerPoint structure summaries.
+
 ## [0.11.0]
 
 - Add bounded visual search, repeated toggles, progress checks and conditional waits to batch.
