@@ -7,13 +7,32 @@ BRIGHT = [255 if i >= 165 else 0 for i in range(256)]
 COLOR = [255 if i >= 68 else 0 for i in range(256)]
 
 
+def core_bounds(mask):
+    # A 4x4 tile needs at least four bright pixels. Restore native bounds below.
+    tiles=mask.reduce(4).point(lambda value:255 if value>=64 else 0)
+    box=tiles.getbbox()
+    if not box:return None
+    x,y,r,b=box
+    return max(0,4*x-4),max(0,4*y-4),min(mask.width,4*r+4),min(mask.height,4*b+4)
+
+
 def detect(image):
     """Reject clutter, multiple blobs, rectangles and targets outside the crop."""
     r, g, b = image.split()
     high = ImageChops.lighter(ImageChops.lighter(r, g), b)
     low = ImageChops.darker(ImageChops.darker(r, g), b)
     mask = ImageChops.multiply(high.point(BRIGHT), ImageChops.subtract(high, low).point(COLOR))
+    # Drop isolated noise only. Multiple substantial targets remain ambiguous.
     box = mask.getbbox()
+    if box and max(box[2]-box[0], box[3]-box[1]) > 128:
+        inner = core_bounds(mask)
+        if inner:
+            x,y,r,b=inner
+            clipped=(max(0,x-3),max(0,y-3),min(image.width,r+3),min(image.height,b+3))
+            sub=mask.crop(clipped)
+            if mask.histogram()[255]-sub.histogram()[255] <= 8 and sub.getbbox():
+                l,t,r,b=sub.getbbox()
+                box=(l+clipped[0],t+clipped[1],r+clipped[0],b+clipped[1])
     if not box:
         return None
     l, t, right, bottom = box
@@ -70,20 +89,47 @@ def same_background(base, frame, first, current):
     return all(high < 48 for _,high in delta.getextrema())
 
 
+def from_change(base, frame, first):
+    """Search the changed area inside the authorized field, excluding the old circle."""
+    delta = ImageChops.difference(base,frame).convert("L").point(lambda v:255 if v>32 else 0)
+    x,y = first["pixel"]
+    radius = first["diameter"]//2+3
+    old=frame.crop((x-radius,y-radius,x+radius+1,y+radius+1)).convert("L")
+    if sum(old.histogram()[max(0,first["background"]-18):first["background"]+19]) < .95*old.width*old.height:
+        return None
+    delta.paste(0,(x-radius,y-radius,x+radius+1,y+radius+1))
+    box = core_bounds(delta)
+    if not box:
+        return None
+    x,y,r,b=box
+    margin=2*first["diameter"]
+    if max(r-x,b-y)>margin:
+        return None
+    l,t=max(0,x-margin),max(0,y-margin)
+    target=detect(frame.crop((l,t,min(frame.width,r+margin),min(frame.height,b+margin))))
+    if target:
+        px,py=target["pixel"]
+        target["pixel"]=[l+px,t+py]
+    return target
+
+
 def track(first, base, count, read, send, stop, error):
     """Require two consistent observations per click. Never retry an old position."""
     start = time.monotonic()
     previous = candidate = None
     frame = base
-    samples = sent = 0
+    samples = sent = recovered = 0
     detect_time = 0
     deadline = start+1.25
     while sent < count:
         stop.check()
         now = time.monotonic()
         if now > min(deadline, start+12):
-            raise error("Target missing, unchanged or unstable. Reobserve.", clicksSent=sent)
+            raise error("Target missing, unchanged or unstable. Inspect the full playfield bounds and remaining count.", clicksSent=sent)
         target = detect(frame)
+        if target is None and previous:
+            target=from_change(base,frame,first)
+            recovered+=int(target is not None)
         samples += 1
         detect_time += time.monotonic()-now
         if target is None:
@@ -112,5 +158,5 @@ def track(first, base, count, read, send, stop, error):
                 candidate = pixel
         stop.pause(.012)
         frame = read()
-    return {"clicksSent": sent, "frames": samples, "detectMs": round(1000*detect_time),
+    return {"clicksSent": sent, "frames": samples, "recoveredFrames": recovered, "detectMs": round(1000*detect_time),
             "trackingMs": round(1000*(time.monotonic()-start))}

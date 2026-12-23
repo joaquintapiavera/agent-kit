@@ -13,6 +13,7 @@ import unicodedata
 
 from PIL import Image, ImageGrab, ImageChops, ImageDraw
 import visual_targets
+import visual_steps
 import psutil
 import win32clipboard
 import win32api
@@ -453,10 +454,16 @@ def grid_fields(state, grid):
 
 
 def publish_image(state,image,destination,*,points=(),grid=False):
+    clean=None
     if state.get("zoom") and state["hwnd"]==0:
+        clean=image
         target=visual_targets.detect(image)
         if target:
             state["visualTarget"]=target
+        else:
+            state["visualTarget"]=None
+    else:
+        visual_steps.CROPS.clear()
     if points or grid:
         image=image.copy()
         annotate_image(image,state,points,grid=grid)
@@ -466,6 +473,8 @@ def publish_image(state,image,destination,*,points=(),grid=False):
         state["displayImage"]=state["image"]
     save_new(destination.with_suffix(".jpg"),data)
     save_new(destination,json.dumps(state,separators=(",",":")).encode("utf-8"))
+    if clean is not None:
+        visual_steps.CROPS.put(destination.stem,clean)
     return state
 
 
@@ -728,13 +737,24 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
     focus_hwnd=getattr(args,"focus_hwnd",None)
     if focus_hwnd is not None and not screen:raise DesktopError("focus_hwnd requires a screen snapshot.")
     steps=args.steps if args.action=="batch" else [dict(action=args.action,**({"pixel":args.pixel,"expect":getattr(args,"expect",None)} if args.action=="click" else {"start":args.start,"end":args.end} if args.action=="drag" else {"text":paste_text if paste_text is not None else args.text_file.read_text(encoding="utf-8-sig")}))]
-    repeat=steps[0]["action"]=="repeat_targets"
+    practice=steps[0]["action"]=="repeat_targets"
+    visual=any(step["action"] in visual_steps.ACTIONS for step in steps)
+    repeat=practice or visual
+    reference=visual_steps.CROPS.get(args.snapshot.stem) if visual else None
+    if visual:
+        if not screen or not initial.get("zoom") or reference is None:
+            raise DesktopError("Capture a fresh screen region for local visual actions.")
+        for step in steps:
+            if step["action"] not in visual_steps.ACTIONS:continue
+            for key in ("sample","watch","progress"):
+                if key in step and (step[key][2]>reference.width or step[key][3]>reference.height):
+                    raise DesktopError("Visual rectangle outside crop. No input sent.")
     tracking={}
     if repeat:
-        if not screen or not initial.get("zoom") or not initial.get("visualTarget"):
-            raise DesktopError("Capture a tight screen region with one bright round practice target first.")
+        if practice and (not screen or not initial.get("zoom") or not initial.get("visualTarget")):
+            raise DesktopError("No visualTarget. Inspect the playfield and capture its full bounds before retrying.")
         if focus_hwnd is not None and focus_hwnd!=initial["foregroundHwnd"]:
-            raise DesktopError("Practice target window mismatch.")
+            raise DesktopError("Visual target window mismatch.")
     has_uia=any(step["action"] in {"invoke","set_value"} for step in steps)
     if screen and has_uia:raise DesktopError("UIA requires a window snapshot.")
     background=has_uia and all(step["action"] in {"invoke","set_value","wait_ms"} for step in steps)
@@ -743,21 +763,22 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
     except win32gui.error:prior_pid=None
     restored=None;uia_results=[];closed=False;after=None;points=[]
     clicked_elements=[]
+    visual_clicks=0
     expected_pid=initial.get("foregroundPid") if screen else None
     expected_hwnd=initial.get("foregroundHwnd") if screen else hwnd
     if screen and expected_pid is None and any(step["action"]!="wait_ms" for step in steps):
         raise DesktopError("Screen snapshot has no verified foreground. Capture again.")
-    def check_practice():
+    def check_visual_window():
         stop.check()
         info=foreground_info()
         if (any(info[k]!=initial[k] for k in ("foregroundHwnd","foregroundPid","foregroundTitle"))
                 or screen_geometry(expected_hwnd)!=initial.get("screenGeometry")):
-            raise DesktopError("Practice window changed.", clicksSent=len(points))
+            raise DesktopError("Visual window changed.", clicksSent=visual_clicks)
         if identity(expected_hwnd)[1]["class"]=="#32770":
-            raise DesktopError("Practice clicks are unavailable in dialogs.", clicksSent=len(points))
+            raise DesktopError("Visual actions are unavailable in dialogs.", clicksSent=visual_clicks)
 
     def screen_focus():
-        if repeat:check_practice()
+        if repeat:check_visual_window()
         elif focus_hwnd is not None:
             focus_screen(focus_hwnd)
         screen_guard(expected_pid=expected_pid, expected_hwnd=expected_hwnd)
@@ -803,28 +824,43 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
                 stop.check()
                 if not screen:check_window(initial)
                 action=step["action"]
-                if action=="repeat_targets":
+                if action=="repeat_targets" or action in visual_steps.ACTIONS:
                     def read_target():
-                        check_practice()
+                        check_visual_window()
                         _,frame=read_frame(0,native_region=initial["region"])
-                        check_practice()
+                        check_visual_window()
                         return frame
 
                     def verify_target(point):
                         verify(point)
                         hit=win32gui.WindowFromPoint(tuple(point))
                         if not hit or win32gui.GetAncestor(hit,2)!=expected_hwnd:
-                            raise DesktopError("Practice area obstructed.", clicksSent=len(points))
-                        check_practice()
+                            raise DesktopError("Visual area obstructed.", clicksSent=visual_clicks)
+                        check_visual_window()
 
                     def send_target(pixel):
+                        nonlocal visual_clicks
                         point=screen_point(initial,pixel)
+                        if action=="click_until":
+                            verify_target(point)
+                            element,parent=element_from_point(point,stop,step["expect"])
+                            verify_expected_element(step["expect"],element,parent,index=index-1,
+                                remaining=0,pixel=pixel,point=point)
+                            fresh=read_target()
+                            if (visual_steps.changed(reference.crop(step["watch"]),fresh.crop(step["watch"]))
+                                    or fresh.crop(step["sample"]).tobytes()!=reference.crop(step["sample"]).tobytes()):
+                                raise DesktopError("Control or indicator changed during UIA verification.")
                         click(point,"left",1,stop,verify_target)
+                        visual_clicks+=1
                         points.append(point)
 
-                    check_practice()
-                    tracking=visual_targets.track(initial["visualTarget"],baseline_image,
-                        step["count"],read_target,send_target,stop,DesktopError)
+                    check_visual_window()
+                    if practice:
+                        tracking=visual_targets.track(initial["visualTarget"],baseline_image,
+                            step["count"],read_target,send_target,stop,DesktopError)
+                    else:
+                        tracking.update(visual_steps.run(step,reference,baseline_image,read_target,
+                                                        send_target,stop,DesktopError))
                 elif action in {"invoke","set_value"}:
                     group=[step]
                     while index<len(steps) and steps[index]["action"] in {"invoke","set_value"}:
@@ -850,6 +886,7 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
                                 verify(target_point)
                                 clicked_elements.append(element)
                             click(point,step.get("button","left"),step.get("clicks",1),stop,verify_click)
+                            visual_clicks+=step.get("clicks",1)
                         else:scroll(point,step["direction"],step["amount"],stop,verify)
                         points.append(point)
                     if not screen and index<len(steps) and steps[index]["action"]!="wait_ms":stop.pause(.04)
@@ -873,7 +910,7 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
                     after,after_image=capture_frame(hwnd,require_foreground=not background and not screen,
                                   allow_foreground=not background,native_region=initial["region"] if screen else None,
                                   zoom=screen and initial.get("zoom",False),stabilize=stop,
-                                  fast=steps[-1]["action"] in {"click","wait_ms","scroll","repeat_targets"})
+                                  fast=repeat or steps[-1]["action"] in {"click","wait_ms","scroll","repeat_targets"})
                     if screen and focus_hwnd is not None and not related_window(focus_hwnd,after["foregroundHwnd"]):
                         raise DesktopError("The focused app changed before the final capture.")
                 except DesktopError:
@@ -884,9 +921,9 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
                     except Exception:restored=False
                 stop.check()
     except Stopped as error:
-        raise DesktopError(str(error), **({"clicksSent":len(points)} if repeat else {})) from error
+        raise DesktopError(str(error), **({"clicksSent":visual_clicks} if repeat else {})) from error
     except DesktopError as error:
-        if repeat:error.evidence["clicksSent"]=len(points)
+        if repeat:error.evidence["clicksSent"]=visual_clicks
         raise
     if closed:
         VISUAL_SESSION.close()

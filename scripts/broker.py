@@ -11,6 +11,7 @@ import time
 from uuid import uuid4
 
 import win32gui
+from visual_steps import CROPS, ACTIONS
 
 from desktop import DesktopError, capture, perform, target, windows, foreground_info, focus_screen, related_window, image_path, grid_fields, MAX_SNAPSHOT_AGE
 from launch import APPS, launch, open_app
@@ -24,7 +25,15 @@ PROGRESS=CUProgress()
 POINT = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2, "description": "Raw snapshot image pixels [x, y] within size (0 <= x < width, 0 <= y < height), matching the grid ticks. Never use 0-1000 normalized coordinates."}
 EXPECT = {"type":"string", "minLength":1, "maxLength":160}
 SNAPSHOT = {"type": "string", "pattern": "^[a-f0-9]{32}$"}
+BOX = {"type":"array","items":{"type":"integer","minimum":0},"minItems":4,"maxItems":4,
+       "description":"Crop image pixels [left,top,right,bottom], exclusive right and bottom."}
+COUNT = {"type":"integer","minimum":1,"maximum":20}
 BATCH_STEPS = {
+    "find_visual":{"sample":BOX},
+    "repeat_visual":{"sample":BOX,"count":COUNT},
+    "click_until":{"sample":BOX,"count":COUNT,"watch":BOX,"progress":BOX,"expect":EXPECT},
+    "wait_until":{"watch":BOX,"condition":{"enum":["changed","stable"]},
+                  "timeout_ms":{"type":"integer","minimum":150,"maximum":5000}},
     "repeat_targets": {"count":{"type":"integer","minimum":1,"maximum":20,
         "description":"Practice only: one moving bright circle in a screen crop. Sole step. Stop on ambiguity."}},
     "click": {"pixel": POINT, "button": {"enum": ["left", "right"]}, "clicks": {"type":"integer","enum":[1,2]}, "expect": EXPECT},
@@ -60,7 +69,7 @@ TOOLS = {
              {"snapshot": SNAPSHOT, "start": POINT, "end": POINT}),
     "paste": ("Type Unicode text without changing the clipboard.",
               {"snapshot": SNAPSHOT, "text": {"type": "string", "minLength": 1, "maxLength": 32768}}),
-    "batch": ("Use one repeat_targets step for repeated practice circles. Otherwise run verified gestures or native UIA actions. Physical Escape cancels. A cropped screen snapshot keeps its region in the returned image; coordinates are relative to that image.",
+    "batch": ("Latest crop: find_visual locates exact sample copies. repeat_visual toggles exactly count identical controls, each must change. click_until needs UIA expect and progress per click until watch changes. Use these alone for reversible tasks. wait_until may follow gestures. Only use repeat_targets if visualTarget is present. Physical Escape cancels. A cropped screen snapshot keeps its region in the returned image; coordinates are relative to that image.",
               {"snapshot": SNAPSHOT,"end_session":{"type":"boolean"},"focus_hwnd":{"type":"integer","minimum":1},
                "annotate":{"type":"boolean"}, "grid":{"type":"boolean","description":"Defaults off for compact crops or repeat_targets, on otherwise."}, "steps": {"type": "array", "minItems": 0, "maxItems": 20,
                 "items": {"oneOf": [schema({"action": {"const": action}, **fields}, ("button","clicks","expect") if action=="click" else ())
@@ -90,7 +99,32 @@ def validate_steps(steps,allow_empty=False):
         required = fields - {"button", "clicks", "expect"} if action == "click" else fields
         if not required <= set(step) <= fields:
             raise DesktopError("Unknown batch step or unexpected parameters.")
-        if action=="repeat_targets":
+        if action in ACTIONS:
+            if action=="wait_until" and (index!=len(steps)-1 or any(v["action"] not in {"click","shortcut","scroll","drag","keys","paste"} for v in steps[:index])):
+                raise DesktopError("Use wait_until last, optionally after gestures.")
+            if action!="wait_until" and len(steps)!=1:
+                raise DesktopError("Visual search and repeat actions must run alone.")
+            for key in ("sample","watch","progress"):
+                if key not in step:continue
+                box=step[key]
+                if not isinstance(box,list) or len(box)!=4 or any(type(v) is not int or v<0 for v in box):
+                    raise DesktopError("Expected four nonnegative visual coordinates.")
+                l,t,r,b=box
+                if min(r-l,b-t)<4 or (key=="sample" and not 8<=min(r-l,b-t)<=max(r-l,b-t)<=160):
+                    raise DesktopError("Use 8–160 px samples and watches at least 4 px wide and high.")
+            if "count" in step and (type(step["count"]) is not int or not 1<=step["count"]<=20):
+                raise DesktopError("Visual count must be 1–20.")
+            if action=="click_until":
+                validate_expect(step["expect"])
+                l,t,r,b=step["sample"]
+                for key in ("watch","progress"):
+                    x,y,u,v=step[key]
+                    if l<u and x<r and t<v and y<b:
+                        raise DesktopError("Observe progress outside the clicked control.")
+            if action=="wait_until" and (step["condition"] not in ("changed","stable")
+                    or type(step["timeout_ms"]) is not int or not 150<=step["timeout_ms"]<=5000):
+                raise DesktopError("Use changed or stable with 150–5000 ms.")
+        elif action=="repeat_targets":
             if len(steps)!=1 or type(step["count"]) is not int or not 1<=step["count"]<=20:
                 raise DesktopError("Use repeat_targets alone with a count from 1 to 20.")
         elif action in {"click","scroll"}:
@@ -201,6 +235,7 @@ def call(name, arguments, state):
     if name=="batch" and arguments.get("end_session") and all(step["action"]=="wait_ms" for step in arguments["steps"]):
         fields=PROGRESS.fields()
         VISUAL_SESSION.close()
+        CROPS.clear()
         POINT_WORKER.close()
         if arguments.get("compact"):
             info={}
@@ -247,6 +282,8 @@ def call(name, arguments, state):
         if arguments.get("end_session"):
             PROGRESS.reset()
             POINT_WORKER.close()
+    if arguments.get("end_session") or evidence.get("closed"):
+        CROPS.clear()
     PROGRESS.finish()
     image=destination.with_name(evidence["displayImage"]) if evidence.get("displayImage") else destination.with_suffix(".jpg")
     evidence.pop("screenGeometry",None)  # private snapshot guard
@@ -294,7 +331,7 @@ def serve():
         reply = {"jsonrpc": "2.0", "id": message["id"]}
         if method == "initialize":
             reply["result"] = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
-                               "serverInfo": {"name": "agent-kit-desktop", "version": "0.10.0"}}
+                               "serverInfo": {"name": "agent-kit-desktop", "version": "0.11.0"}}
         elif method == "ping":
             reply["result"] = {}
         elif method == "tools/list":
@@ -316,6 +353,7 @@ def serve():
                     fields.update(error.evidence);fields["overlay"]={"removed":True}
                 if "ESC_STOP" in str(error):
                     PROGRESS.reset()
+                    CROPS.clear()
                     POINT_WORKER.close()
                 args=params.get("arguments")
                 if isinstance(args,dict) and args.get("compact") is True:

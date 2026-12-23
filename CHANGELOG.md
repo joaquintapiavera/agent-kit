@@ -4,6 +4,12 @@ All notable changes to Agent Kit are documented here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.11.0]
+
+- Add bounded visual search, repeated toggles, progress checks and conditional waits to batch.
+- Retry one transient unnamed UIA pane and recover practice circles from local changes within the captured field.
+- Distinguish missing practice targets explicitly and prefer the complete playfield before starting.
+
 ## [0.10.0]
 
 - Track moving practice circles locally in a bounded repeat_targets batch with foreground checks and Esc cancellation.

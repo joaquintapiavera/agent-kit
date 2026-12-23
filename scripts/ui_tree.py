@@ -199,7 +199,16 @@ atexit.register(POINT_WORKER.close)
 
 
 def element_from_point(point, stop, expect=None):
-    return POINT_WORKER.query(point, stop, 3.0 if expect is not None else .25, include_parent=expect is not None)
+    started=time.monotonic()
+    element,parent=POINT_WORKER.query(point,stop,3.0 if expect is not None else .25,
+                                      include_parent=expect is not None)
+    # Chromium may expose an unnamed pane until its accessibility tree is active.
+    if (expect and not parent and element and element.get("controlType")=="Pane"
+            and not element.get("name") and not element.get("automationId")
+            and time.monotonic()-started<2.5):
+        stop.pause(.20)
+        return POINT_WORKER.query(point,stop,.30,include_parent=True)
+    return element,parent
 
 
 def point_automation():

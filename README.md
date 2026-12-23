@@ -1,6 +1,6 @@
 <h1><img src="assets/icon-toast.png" width="40" height="40" alt="Agent Kit logo"> Agent Kit</h1>
 
-![Release v0.10.0](https://img.shields.io/badge/release-v0.10.0-2563eb)
+![Release v0.11.0](https://img.shields.io/badge/release-v0.11.0-2563eb)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078d4)
 ![Python 3.13 / 3.14](https://img.shields.io/badge/Python-3.13%20%7C%203.14-3776ab)
 ![License MIT](https://img.shields.io/badge/license-MIT-green)
@@ -27,7 +27,7 @@ flowchart TD
 
 | Component | Implementation |
 | --- | --- |
-| Plugin manifest | `plugin.json`, native Antigravity plugin version 0.10.0 |
+| Plugin manifest | `plugin.json`, native Antigravity plugin version 0.11.0 |
 | Desktop MCP | `scripts/broker.py`, local stdio, 10 tools |
 | Lifecycle hooks | One named hook configuration with two events in `hooks.json` |
 | Runtime | uv-locked Python 3.13.6 and Windows MCP Python 3.14.11 |
@@ -38,10 +38,10 @@ flowchart TD
 
 | Metric | Validated baseline |
 | --- | ---: |
-| Gemma 3 rule and skill Markdown | 957 tokens |
+| Gemma 3 rule and skill Markdown | 949 tokens |
 | Desktop tool-name allowance | 47 tokens |
 | Figma tool-name allowance | 429 tokens |
-| **Base total** | **1,433 / 1,460 tokens** |
+| **Base total** | **1,425 / 1,460 tokens** |
 | Figma eager tools (`figmaEager`) | 0 |
 
 The baseline combines local Gemma 3 tokenizer counts for the Markdown with the recorded conservative name allowances. Actual conversation usage depends on the model, installed integrations, tool schemas and invoked skills. Figma remains a separately configured, lazy integration.
@@ -85,7 +85,7 @@ $agy = "$env:USERPROFILE\.gemini\bin\agy.exe"
 & $agy plugin list --json
 ```
 
-Expected components for v0.10.0 are `hooks: 1`, `skills: 4`, `rules: 1`, `mcpServers: 1` and an empty `findings` array. One named hook configuration contains both active lifecycle events.
+Expected components for v0.11.0 are `hooks: 1`, `skills: 4`, `rules: 1`, `mcpServers: 1` and an empty `findings` array. One named hook configuration contains both active lifecycle events.
 
 ### Workspace-only development
 
@@ -114,6 +114,19 @@ For source-mode desktop and Office scripts, use `uv run --locked python scripts/
 | `batch` | Execute a bounded input sequence, clipboard image or UIA actions and return an image |
 
 Use `windows` to identify the target, `capture(hwnd=0, focus_hwnd=...)` for interactive screen work, or `capture(hwnd=...)` for window snapshots. Images are JPEG at up to 1280 pixels wide. Use the returned `scale` and `pixelScale` for coordinate mapping.
+
+### Local visual actions
+
+Use a fresh screen crop of up to 4,194,304 pixels and its latest snapshot ID. The broker retains a single clean crop in memory for up to 120 seconds. A new visual observation replaces it. Coordinates are relative to the returned crop. Rectangles use [left, top, right, bottom] with exclusive right and bottom edges.
+
+| Batch action | Behavior |
+|---|---|
+| `find_visual` | Return centers of exact RGB copies of a distinctive `sample` rectangle (8–160 px per side). No input. |
+| `repeat_visual` | Set `sample` around one reversible toggle and `count` to the exact number of matches (1–20). Check all remaining positions before and after each click. Stop if the clicked sample stays unchanged. |
+| `wait_until` | Watch `watch` for two stable observations, optionally requiring a change from the reference. Set `condition` to `stable` or `changed` and `timeout_ms` to 150–5000. May follow gestures as the last step. |
+| `click_until` | For a single stable control, require a matching UIA `expect`, unique `sample`, and a visible change in `progress` per click. Stop when `watch` changes or fail at `count` (1–20). Keep both indicators outside the sample. |
+
+Each search or repeat action runs alone. Use only for reversible tasks. Do not automate approvals, payments, submissions or verification challenges. Exact matching is sensitive to scale, hover and animation. On uncertainty, inspect the current state before resuming. An observed pixel change does not prove business success.
 
 For aim practice, the desktop skill selects a single local tracking batch automatically. Capture only the playfield with `compact: true` and a screen `region`. If `visualTarget` appears and the task is to hit moving practice circles, pass the capture ID to `batch` with `steps: [{"action":"repeat_targets","count":10}]`. Check the score separately. The returned `clicksSent` counts inputs, not hits.
 
