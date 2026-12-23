@@ -751,7 +751,7 @@ def verify_expected_element(expected, element, parent, *, index, remaining, pixe
                      for item in (element, parent) if item
                      for key in ("name", "automationId", "controlType")):
         return
-    raise DesktopError("Expected click control not found; batch stopped before mouse input.",
+    raise DesktopError("Label mismatch. This click was blocked. Compare actualElement with intended control before retrying.",
                        abortedStepIndex=index, remainingStepsSkipped=remaining,
                        expected=expected, actualElement=element, pixel=list(pixel),
                        screenPoint=list(point))
@@ -798,6 +798,13 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
     focus_hwnd=getattr(args,"focus_hwnd",None)
     if focus_hwnd is not None and not screen:raise DesktopError("focus_hwnd requires a screen snapshot.")
     steps=args.steps if args.action=="batch" else [dict(action=args.action,**({"pixel":args.pixel,"expect":getattr(args,"expect",None)} if args.action=="click" else {"start":args.start,"end":args.end} if args.action=="drag" else {"text":paste_text if paste_text is not None else args.text_file.read_text(encoding="utf-8-sig")}))]
+    # Reject invalid later gestures before the first mouse or keyboard event.
+    for step in steps:
+        if step["action"] in {"click","scroll"}:
+            screen_point(initial,step["pixel"])
+        elif step["action"]=="drag":
+            screen_point(initial,step["start"])
+            screen_point(initial,step["end"])
     before_started=time.perf_counter()
     practice=steps[0]["action"]=="repeat_targets"
     visual=any(step["action"] in visual_steps.ACTIONS for step in steps)
@@ -806,7 +813,7 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
     reference=visual_steps.CROPS.get(args.snapshot.stem) if repeat else None
     if visual:
         if not screen or (not waiting and not initial.get("zoom")) or reference is None:
-            raise DesktopError("Capture a fresh screen region for local visual actions.")
+            raise DesktopError("Use the latest screen capture for waits. Search and repeat require a screen region.")
         for step in steps:
             if step["action"] not in visual_steps.ACTIONS:continue
             for key in ("sample","watch","progress"):
@@ -819,7 +826,7 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
         if focus_hwnd is not None and focus_hwnd!=initial["foregroundHwnd"]:
             raise DesktopError("Visual target window mismatch.")
     has_uia=any(step["action"] in {"invoke","set_value"} for step in steps)
-    if screen and has_uia:raise DesktopError("UIA requires a window snapshot.")
+    if screen and has_uia:raise DesktopError("Use capture(hwnd=foregroundHwnd) before invoke/set_value. Omit focus_hwnd.")
     background=has_uia and all(step["action"] in {"invoke","set_value","wait_ms"} for step in steps)
     prior=win32gui.GetForegroundWindow()
     try:prior_pid=win32process.GetWindowThreadProcessId(prior)[1] if prior else None
@@ -961,14 +968,18 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
                         if action=="click":
                             def verify_click(target_point):
                                 verify(target_point)
+                                if not step.get("expect") and not getattr(args,"inspect_clicks",True):
+                                    return
                                 element, parent = element_from_point(target_point, stop, step.get("expect"))
                                 verify_expected_element(step.get("expect"), element, parent,
                                     index=index-1, remaining=len(steps)-index,
                                     pixel=step["pixel"], point=target_point)
                                 verify(target_point)
                                 clicked_elements.append(element)
-                            click(point,step.get("button","left"),step.get("clicks",1),stop,verify_click)
-                            visual_clicks+=step.get("clicks",1)
+                            for press in range(step.get("clicks",1)):
+                                if press:stop.pause(.08)
+                                click(point,step.get("button","left"),1,stop,verify_click)
+                                visual_clicks+=1
                         else:scroll(point,step["direction"],step["amount"],stop,verify)
                         points.append(point)
                     if not screen and index<len(steps) and steps[index]["action"]!="wait_ms":stop.pause(.04)
@@ -1009,9 +1020,13 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
                     except Exception:restored=False
                 stop.check()
     except Stopped as error:
-        raise DesktopError(str(error), **({"clicksSent":visual_clicks} if repeat else {})) from error
+        raise DesktopError(str(error), **({"clicksSent":visual_clicks} if repeat or visual_clicks else {})) from error
     except DesktopError as error:
-        if repeat:error.evidence["clicksSent"]=visual_clicks
+        if repeat or visual_clicks or "abortedStepIndex" in error.evidence:
+            error.evidence["clicksSent"]=visual_clicks
+        if (screen and not visual_clicks and error.evidence.get("abortedStepIndex")==0
+                and not getattr(args,"end_session",False) and visual_steps.CROPS.get(args.snapshot.stem) is not None):
+            error.evidence["snapshotReusable"]=True
         raise
     if closed:
         VISUAL_SESSION.close()
@@ -1030,6 +1045,7 @@ def perform(client,args,destination,paste_text=None,frame_callback=None):
                            "actions":round(1000*(actions_done-actions_started)),
                            "after":round(1000*(time.perf_counter()-actions_done))}
     result.update(difference)
+    if waiting:tracking["clicksSent"]=visual_clicks
     if tracking:result.update(tracking)
     if "visualTarget" in after:result["visualTarget"]=after["visualTarget"]
     if "displayImage" in after:result["displayImage"]=after["displayImage"]

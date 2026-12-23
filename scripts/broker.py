@@ -23,7 +23,7 @@ from cu_progress import CUProgress,ProgressStop
 PROGRESS=CUProgress()
 
 POINT = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2, "description": "Raw snapshot image pixels [x, y] within size (0 <= x < width, 0 <= y < height), matching the grid ticks. Never use 0-1000 normalized coordinates."}
-EXPECT = {"type":"string", "minLength":1, "maxLength":160}
+EXPECT = {"type":"string", "minLength":1, "maxLength":160,"description":"Literal visible control label or automation ID, never an instruction."}
 SNAPSHOT = {"type": "string", "pattern": "^[a-f0-9]{32}$"}
 BOX = {"type":"array","items":{"type":"integer","minimum":0},"minItems":4,"maxItems":4,
        "description":"Snapshot pixels [left,top,right,bottom], exclusive right and bottom."}
@@ -63,7 +63,7 @@ TOOLS = {
     "ui_tree": ("Read visible interactive controls in a window without activating it.", {"hwnd": {"type":"integer","minimum":1}}),
     "launch": ("Reuse an app window or open a locally enabled app alias.", {"app": {"type": "string", "enum": list(APPS)}}),
     "open_app": ("Resolve and open an installed app by name, with explicit user approval.", {"name":{"type":"string","minLength":1,"maxLength":100}}),
-    "capture": ("Capture the primary screen (hwnd omitted or 0) or a window. Returns a JPEG and snapshot ID. Use region [left,top,right,bottom] in returned full image pixels. For moving practice circles crop the play area, then batch repeat_targets.",
+    "capture": ("CU: screen via focus_hwnd (omit hwnd), window via hwnd alone for UIA. Returns a JPEG and snapshot ID. Use region [left,top,right,bottom] in returned full image pixels. For moving practice circles crop the play area, then batch repeat_targets.",
                 {"hwnd": {"type": "integer", "minimum": 0},"target":{"enum":["screen","window"]},
                  "region_space":{"enum":["auto","image","native"]},"focus_hwnd":{"type":"integer","minimum":1},"grid":{"type":"boolean","description":"Defaults off for compact crops or repeat_targets, on otherwise."},"region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4}}),
     "click": ("Left click an inspected image pixel from a fresh snapshot.",
@@ -72,8 +72,8 @@ TOOLS = {
              {"snapshot": SNAPSHOT, "start": POINT, "end": POINT}),
     "paste": ("Type Unicode text without changing the clipboard.",
               {"snapshot": SNAPSHOT, "text": {"type": "string", "minLength": 1, "maxLength": 32768}}),
-    "batch": ("Max 20 steps including waits. Reuse returned id. Stable UI: group gestures. Loading: finish with wait_until changed or stable, optionally watch a box. Latest crop: find_visual for exact matches, repeat_visual for identical reversible toggles, click_until for named controls with progress. Practice: only repeat_targets with visualTarget, count scored targets. Esc cancels. Verify before ending.",
-              {"snapshot": SNAPSHOT,"image_mode":{"enum":["always","changes"],"description":"changes reuses a byte-identical prior JPEG."},"end_session":{"type":"boolean"},"focus_hwnd":{"type":"integer","minimum":1},
+    "batch": ("Max 20 steps including waits. Reuse returned id. Group gestures. Only screen gestures may precede wait_until (last, watch relevant box). Window only: invoke/set_value. Latest crop: find_visual for exact matches, repeat_visual for identical reversible toggles, click_until for named controls with progress. Practice: only repeat_targets with visualTarget, count scored targets. Esc cancels. Verify before ending.",
+              {"snapshot": SNAPSHOT,"inspect_clicks":{"type":"boolean","default":True,"description":"False skips optional UIA metadata for reversible pixel clicks. expect always checks."},"image_mode":{"enum":["always","changes"],"description":"changes reuses a byte-identical prior JPEG."},"end_session":{"type":"boolean"},"focus_hwnd":{"type":"integer","minimum":1},
                "annotate":{"type":"boolean"}, "grid":{"type":"boolean","description":"Defaults off for compact crops or repeat_targets, on otherwise."}, "steps": {"type": "array", "minItems": 0, "maxItems": MAX_STEPS,
                 "items": {"oneOf": [schema({"action": {"const": action}, **fields}, STEP_OPTIONAL.get(action,()))
                                     for action, fields in BATCH_STEPS.items()]}}}),
@@ -83,12 +83,16 @@ TOOLS = {
 for tool in ("capture","batch"):
     TOOLS[tool][1]["compact"]={"type":"boolean","default":False,"description":"Use true for concise visual replies."}
 
-OPTIONAL={"foreground":("hwnd",),"capture":("compact","hwnd","target","focus_hwnd","region","region_space","grid"),"click":("expect",),"batch":("compact","image_mode","end_session","focus_hwnd","annotate","grid")}
+OPTIONAL={"foreground":("hwnd",),"capture":("compact","hwnd","target","focus_hwnd","region","region_space","grid"),"click":("expect",),"batch":("compact","inspect_clicks","image_mode","end_session","focus_hwnd","annotate","grid")}
 
 
 def describe():
     return [{"name": name, "description": description, "inputSchema": schema(properties,OPTIONAL.get(name,()))}
             for name, (description, properties) in TOOLS.items()]
+
+
+def invalid_text(text):
+    return any(not char.isprintable() and char not in "\n\t" for char in text)
 
 
 def validate_steps(steps,allow_empty=False):
@@ -107,7 +111,7 @@ def validate_steps(steps,allow_empty=False):
             raise DesktopError("Unknown batch step or unexpected parameters.")
         if action in ACTIONS:
             if action=="wait_until" and (index!=len(steps)-1 or any(v["action"] not in {"click","shortcut","scroll","drag","keys","paste"} for v in steps[:index])):
-                raise DesktopError("Use wait_until last, optionally after gestures.")
+                raise DesktopError("Use wait_until last on screen after gestures only. For window UIA inspect the returned frame instead.")
             if action!="wait_until" and len(steps)!=1:
                 raise DesktopError("Visual search and repeat actions must run alone.")
             for key in ("sample","watch","progress"):
@@ -154,7 +158,7 @@ def validate_steps(steps,allow_empty=False):
             if action=="set_value" and (not isinstance(step["text"],str) or len(step["text"])>32768 or "\x00" in step["text"]):
                 raise DesktopError("Invalid control value.")
         elif action == "keys":
-            if not isinstance(step["text"],str) or not 0<len(step["text"])<=2000 or any(not char.isprintable() and char not in "\n\t" for char in step["text"]):
+            if not isinstance(step["text"],str) or not 0<len(step["text"])<=2000 or invalid_text(step["text"]):
                 raise DesktopError("Use printable text, newline or tab, up to 2000 characters.")
         elif action == "shortcut":
             key = step["key"]
@@ -164,7 +168,7 @@ def validate_steps(steps,allow_empty=False):
         elif action == "clipboard_image":
             image_path(step["path"])
         elif action == "paste":
-            if not isinstance(step["text"], str) or not 0 < len(step["text"]) <= 32768 or "\x00" in step["text"]:
+            if not isinstance(step["text"], str) or not 0 < len(step["text"]) <= 32768 or invalid_text(step["text"]):
                 raise DesktopError("Invalid paste text.")
         elif type(step["ms"]) is not int or not 0 <= step["ms"] <= 5000:
             raise DesktopError("The wait must be between 0 and 5000 ms.")
@@ -192,13 +196,14 @@ def validate(name, arguments):
             not isinstance(value, list) or len(value) != 2 or any(type(item) is not int for item in value)
         ):
             raise DesktopError("Expected a pair of integer image coordinates.")
-        if key == "text" and (not isinstance(value, str) or not 0 < len(value) <= 32768 or "\x00" in value):
+        if key == "text" and (not isinstance(value, str) or not 0 < len(value) <= 32768 or invalid_text(value)):
             raise DesktopError("Invalid paste text.")
         if key == "steps":
             validate_steps(value,arguments.get("end_session") is True)
         if key=="end_session" and type(value) is not bool:raise DesktopError("Invalid end_session.")
         if key=="expect":validate_expect(value)
         if key=="image_mode" and value not in ("always","changes"):raise DesktopError("Invalid image_mode.")
+        if key=="inspect_clicks" and type(value) is not bool:raise DesktopError("Invalid inspect_clicks.")
         if key=="compact" and type(value) is not bool:raise DesktopError("Invalid compact.")
         if key=="grid" and type(value) is not bool:raise DesktopError("Invalid grid.")
         if key=="annotate" and type(value) is not bool:raise DesktopError("Invalid annotate.")
@@ -211,7 +216,7 @@ def validate(name, arguments):
             (arguments["target"] not in ("screen","window") or (arguments["target"]=="window")!=(arguments.get("hwnd",0)>0))):
         raise DesktopError("Choose screen with hwnd 0, or window with a positive hwnd.")
     if name=="capture" and arguments.get("hwnd",0)>0 and ("focus_hwnd" in arguments or "region" in arguments):
-        raise DesktopError("focus_hwnd and region require screen capture.")
+        raise DesktopError("Omit hwnd for screen capture with focus_hwnd or region. Window UIA needs hwnd alone.")
 
 
 def content(value, screenshot=None):
@@ -301,8 +306,11 @@ def call(name, arguments, state):
         frames=[]
         try:
             evidence = perform(None, parameters, destination, paste_text=arguments.get("text"),frame_callback=frames.append)
-        except Exception:
-            CROPS.clear(arguments["snapshot"])
+        except Exception as error:
+            # No input on a first-step label mismatch. Keep the original cache
+            # deadline and all live identity/geometry checks on the next call.
+            if not getattr(error,"evidence",{}).get("snapshotReusable"):
+                CROPS.clear(arguments["snapshot"])
             if arguments.get("end_session"):
                 VISUAL_SESSION.close()
                 POINT_WORKER.close()
@@ -338,7 +346,10 @@ def call(name, arguments, state):
             evidence.pop("uia",None)
     if name in ("capture","batch"):
         evidence["brokerMs"]=round((time.perf_counter()-started)*1000)
-    return content({"id":identifier,**evidence},image)
+    result=content({"id":identifier,**evidence},image)
+    if evidence.get("conditionMet") is False:
+        result["isError"]=True
+    return result
 
 
 def prune_snapshots(state):
@@ -372,7 +383,7 @@ def serve():
         reply = {"jsonrpc": "2.0", "id": message["id"]}
         if method == "initialize":
             reply["result"] = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
-                               "serverInfo": {"name": "agent-kit-desktop", "version": "0.12.0"}}
+                               "serverInfo": {"name": "agent-kit-desktop", "version": "0.13.0"}}
         elif method == "ping":
             reply["result"] = {}
         elif method == "tools/list":
@@ -390,7 +401,7 @@ def serve():
                 info=foreground_info()
                 info["foregroundChanged"]=PROGRESS.last_foreground is not None and (info["foregroundProcess"],info["foregroundPid"])!=PROGRESS.last_foreground
                 if isinstance(error,ProgressStop):
-                    VISUAL_SESSION.close();POINT_WORKER.close()
+                    VISUAL_SESSION.close();POINT_WORKER.close();CROPS.clear()
                     fields.update(error.evidence);fields["overlay"]={"removed":True}
                 if "ESC_STOP" in str(error):
                     PROGRESS.reset()
@@ -412,6 +423,7 @@ def main():
     finally:
         POINT_WORKER.close()
         VISUAL_SESSION.close()
+        CROPS.clear()
 
 
 if __name__ == "__main__":

@@ -109,12 +109,17 @@ def run(step, reference, current, read, send, stop, error):
                     and (stable_only or changed(before,patch)) and time.monotonic() <= end):
                 return frame
             previous = patch
+        if action == "wait_until":
+            return None
         raise error("Visual condition timed out. Reobserve before continuing.", clicksSent=sent)
 
     if action == "wait_until":
         box = step.get("watch",(0,0,*reference.size))
-        wait(box, reference.crop(box), step["timeout_ms"]/1000, step["condition"]=="stable")
-        return {"conditionMet": True, "waitMs": round(1000*(time.monotonic()-started))}
+        frame = wait(box, reference.crop(box), step["timeout_ms"]/1000, step["condition"]=="stable")
+        result = {"conditionMet": frame is not None, "waitMs": round(1000*(time.monotonic()-started))}
+        if frame is None:
+            result["error"] = "Visual wait timed out. Inspect returned frame before any retry."
+        return result
 
     sample = reference.crop(step["sample"])
     w,h = sample.size

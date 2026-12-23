@@ -4,6 +4,13 @@ All notable changes to Agent Kit are documented here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.13.0]
+
+- Prioritize requested CU and native routes, preserve user restrictions and limit retries.
+- Skip optional accessibility lookups for reversible pixel batches on request. Validate later coordinates and paste text before input.
+- Preserve clean references on first-step label mismatch, account for partial clicks and return inspection evidence on visual wait timeout.
+- Inspect DOCX, XLSX, PPTX and HTML files together with count-only local reports.
+
 ## [0.12.0]
 
 - Support full-screen conditional waits, optional unchanged-image reuse, phase timings and explicit focus recovery.

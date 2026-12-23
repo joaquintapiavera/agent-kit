@@ -10,6 +10,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
+    if sys.argv[1:2] == ["verify"]:
+        from verify_outputs import main as verify
+        return verify(sys.argv[2:])
     if sys.argv[1:2] == ["browser"]:
         from browser import main as browser_main
         return browser_main(sys.argv[2:])
@@ -21,7 +24,7 @@ def main():
 
         return inspect_main(sys.argv[3:])
     if len(sys.argv) < 2 or sys.argv[1] not in {"desktop", "office", "broker", "python"}:
-        raise SystemExit("Usage: python scripts/run.py {desktop|office|broker|python} [arguments]")
+        raise SystemExit("Usage: python scripts/run.py {desktop|office|broker|python|verify} [arguments]")
     config = ROOT / "runtime.local.json"
     if not config.is_file():
         raise SystemExit("Installed runtime descriptor is missing. In source mode use uv run --locked.")

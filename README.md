@@ -1,6 +1,6 @@
 <h1><img src="assets/icon-toast.png" width="40" height="40" alt="Agent Kit logo"> Agent Kit</h1>
 
-![Release v0.12.0](https://img.shields.io/badge/release-v0.12.0-2563eb)
+![Release v0.13.0](https://img.shields.io/badge/release-v0.13.0-2563eb)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078d4)
 ![Python 3.13 / 3.14](https://img.shields.io/badge/Python-3.13%20%7C%203.14-3776ab)
 ![License MIT](https://img.shields.io/badge/license-MIT-green)
@@ -27,7 +27,7 @@ flowchart TD
 
 | Component | Implementation |
 | --- | --- |
-| Plugin manifest | `plugin.json`, native Antigravity plugin version 0.12.0 |
+| Plugin manifest | `plugin.json`, native Antigravity plugin version 0.13.0 |
 | Desktop MCP | `scripts/broker.py`, local stdio, 10 tools |
 | Lifecycle hooks | One named hook configuration with two events in `hooks.json` |
 | Runtime | uv-locked Python 3.13.6 and Windows MCP Python 3.14.11 |
@@ -38,10 +38,10 @@ flowchart TD
 
 | Metric | Validated baseline |
 | --- | ---: |
-| Gemma 3 rule and skill Markdown | 916 tokens |
+| Gemma 3 rule and skill Markdown | 957 tokens |
 | Desktop tool-name allowance | 47 tokens |
 | Figma tool-name allowance | 429 tokens |
-| **Base total** | **1,392 / 1,460 tokens** |
+| **Base total** | **1,433 / 1,460 tokens** |
 | Figma eager tools (`figmaEager`) | 0 |
 
 The baseline combines local Gemma 3 tokenizer counts for the Markdown with the recorded conservative name allowances. Actual conversation usage depends on the model, installed integrations, tool schemas and invoked skills. Figma remains a separately configured, lazy integration.
@@ -85,7 +85,7 @@ $agy = "$env:USERPROFILE\.gemini\bin\agy.exe"
 & $agy plugin list --json
 ```
 
-Expected components for v0.12.0 are `hooks: 1`, `skills: 4`, `rules: 1`, `mcpServers: 1` and an empty `findings` array. One named hook configuration contains both active lifecycle events.
+Expected components for v0.13.0 are `hooks: 1`, `skills: 4`, `rules: 1`, `mcpServers: 1` and an empty `findings` array. One named hook configuration contains both active lifecycle events.
 
 ### Workspace-only development
 
@@ -116,6 +116,10 @@ For source-mode desktop and Office scripts, use `uv run --locked python scripts/
 Use `windows` to identify the target, `capture(hwnd=0, focus_hwnd=...)` for interactive screen work, or `capture(hwnd=...)` for window snapshots. Images are JPEG at up to 1280 pixels wide. Use the returned `scale` and `pixelScale` for coordinate mapping.
 
 ### Choosing a workflow
+
+An explicit method takes precedence. For example, “usa el MCP de CU” selects the desktop MCP even for a Canva or Figma task. An explicit connector request selects that connector. Keep UI-only and no-reset constraints across retries. When a required route fails, ask before substituting. These are agent instructions. The desktop server receives tool arguments, not the chat transcript, and cannot block another provider.
+
+For reversible pixel gestures, set `inspect_clicks=false` on a batch to skip optional per-click UIA metadata. The default is true. A click with `expect` always checks the control. Supply the literal label. A first-click mismatch can return `snapshotReusable` while the cache is live. Recheck intent and the current UI before retrying. A visual wait timeout remains an MCP error and includes a new snapshot when observation is safe, `conditionMet=false` and the completed click count. Avoid replaying successful input.
 
 Use a connected integration for structured edits when the user has not specified a medium. For desktop work, prefer named UIA actions where available. Group stable gestures into batches of up to 20 steps, including waits. An oversized request reports the requested count and executes zero steps. Split at a point where the result can be checked and pass the new snapshot ID to the next batch.
 
@@ -153,6 +157,10 @@ For visual workflows, an explicit `focus_hwnd` matching the original target allo
 Physical input requires a verified foreground target and a fresh snapshot. A failed foreground restoration stops input. UIA actions can operate without physical input when supported. Press **Esc** physically to stop a desktop session. The visual progress indicator has a 35-second idle lease. The progress counter uses a separate 120-second inactivity window. End only after verifying the outcome with `batch(snapshot=id, end_session=true, steps=[])`.
 
 Allowed app aliases can be reduced through `allowed-apps.json`. App resolution uses installed application registrations, Start menu shortcuts and PATH. Shell and script interpreters are excluded from app launching.
+
+## Local output checks
+
+Run `python scripts/run.py verify report.docx data.xlsx slides.pptx index.html` with any subset of these formats. Results use one-based input order and contain counts only. Unsupported inputs, missing HTML fragment targets and cached Excel errors return a nonzero status. Empty formula caches require separate review and recalculation. The Word count includes table text. PowerPoint reports top-level bounds and picture-only slides. HTML is parsed statically without executing scripts or requesting URLs. Check rendered output, interactive flows and external links separately.
 
 ## Skills
 
